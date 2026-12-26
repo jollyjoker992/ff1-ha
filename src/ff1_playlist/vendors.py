@@ -10,18 +10,24 @@ another address.
 | `resolver` | Feral File's source resolver (it reads Raster for its clients): what a link names, an artist's works across platforms | by a work's or series' link, or an artist's wallet address |
 
 A vendor answers `search(query)` with candidates and `works(candidate, limit)` with the works of one. A vendor
-that is down or changed its answer raises `VendorError`; the caller goes on with the others.
+that is down or changed its answer raises `VendorError`; the caller goes on with the others. `searches(query)` is
+the same search in the parts that can be asked at once.
 """
 
 from __future__ import annotations
 
+import http.client
 import json
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from dataclasses import dataclass, field
 from typing import Any, Callable
+
+from .parallel import TIMEOUT
 
 FEED = "https://feed.feralfile.com/api/v1"
 ARTBLOCKS = "https://data.artblocks.io/v1/graphql"
@@ -70,19 +76,31 @@ class Candidate:
 
 
 # ---------- transport: these hosts, https, JSON, a size cap ----------
-def fetch(url: str, body: dict[str, Any] | None = None, timeout: float = 30) -> Any:
+def fetch(url: str, body: dict[str, Any] | None = None, timeout: float = TIMEOUT) -> Any:
+    """One request, over in `timeout` seconds whatever the host does: a slow trickle counts as no answer."""
+    deadline = time.monotonic() + timeout
     parts = urllib.parse.urlsplit(url)
     if parts.scheme != "https" or parts.hostname not in HOSTS:
         raise VendorError(f"{parts.hostname or url} is not one of the sources")
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(url, data=data, headers={"User-Agent": USER_AGENT, "Accept": "application/json",
+                                                          "Accept-Encoding": "gzip",
                                                           **({"Content-Type": "application/json"} if data else {})})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            raw = r.read(MAX_BYTES + 1)
+            unzip = zlib.decompressobj(31) if r.headers.get("Content-Encoding") == "gzip" else None
+            raw = b""
+            while len(raw) <= MAX_BYTES and (chunk := r.read1(1 << 16)):
+                raw += unzip.decompress(chunk, MAX_BYTES + 1 - len(raw)) if unzip else chunk
+                if time.monotonic() > deadline:
+                    raise TimeoutError
     except urllib.error.HTTPError as e:
         raise VendorError(f"{parts.hostname}: HTTP {e.code}") from e
-    except (urllib.error.URLError, OSError, TimeoutError) as e:
+    except TimeoutError as e:
+        raise VendorError(f"{parts.hostname}: no answer in {timeout:.0f} s") from e
+    except (urllib.error.URLError, OSError, http.client.HTTPException, zlib.error) as e:
+        if isinstance(getattr(e, "reason", None), TimeoutError):
+            raise VendorError(f"{parts.hostname}: no answer in {timeout:.0f} s") from e
         raise VendorError(f"{parts.hostname}: {type(e).__name__}") from e
     if len(raw) > MAX_BYTES:
         raise VendorError(f"{parts.hostname}: the answer is too large")
@@ -120,12 +138,23 @@ def _like(query: str) -> str:
     return "%" + re.sub(r"[%_\\]", " ", query).strip() + "%"
 
 
-# ---------- Art Blocks ----------
-class ArtBlocks:
-    name = "artblocks"
+class Vendor:
+    name = ""
 
     def __init__(self, get: Fetch = fetch) -> None:
         self.get = get
+
+    def search(self, query: str) -> list[Candidate]:
+        raise NotImplementedError
+
+    def searches(self, query: str) -> list[Callable[[], list[Candidate]]]:
+        return [lambda: self.search(query)]
+
+
+# ---------- Art Blocks ----------
+class ArtBlocks(Vendor):
+    name = "artblocks"
+    TOKEN = "token_id invocation contract_address live_view_url preview_asset_url"
 
     def search(self, query: str) -> list[Candidate]:
         if ADDRESS.match(query) or query.startswith("http"):
@@ -146,20 +175,20 @@ class ArtBlocks:
         return out
 
     def _artist_works(self, c: Candidate, limit: int) -> list[Work]:
-        """A few works of each of the artist's projects, the projects in the order they were made."""
-        data = _graphql(self.get, ARTBLOCKS, """query($a:String!){projects_metadata(where:{chain_id:{_eq:1},
-            artist_address:{_eq:$a},invocations:{_gt:"0"}},order_by:{project_id:asc},limit:40){id name artist_name}}""",
-                        {"a": c.id})
-        projects = [p for p in data.get("projects_metadata") or [] if _s(p.get("id"))]
-        if not projects:
-            return []
-        each, out = max(1, limit // len(projects)), []
-        for p in projects:
-            if len(out) >= limit:
-                break
-            out += self.works(Candidate(self.name, "collection", p["id"], _s(p.get("name")), _s(p.get("artist_name"))),
-                              min(each, limit - len(out)))
-        return out
+        """A few works of each of the artist's projects, the projects in the order they were made: one request."""
+        data = _graphql(self.get, ARTBLOCKS, """query($a:String!,$n:Int!){projects_metadata(where:{chain_id:{_eq:1},
+            artist_address:{_eq:$a},invocations:{_gt:"0"}},order_by:{project_id:asc},limit:40){name artist_name
+            tokens(order_by:{invocation:asc},limit:$n){%s}}}""" % self.TOKEN, {"a": c.id, "n": limit})
+        projects = data.get("projects_metadata") or []
+        each = max(1, limit // max(1, len(projects)))
+        return [w for p in projects
+                for w in self._tokens(p.get("tokens"), _s(p.get("name")), _s(p.get("artist_name")))[:each]][:limit]
+
+    @staticmethod
+    def _tokens(tokens: Any, name: str, artist: str) -> list[Work]:
+        return [Work(f"{name} #{t.get('invocation')}", source, artist, https(t.get("preview_asset_url")), "web", "evm",
+                     _s(t.get("contract_address")), _s(t.get("token_id")), "erc721")
+                for t in tokens or [] if (source := https(t.get("live_view_url")))]
 
     def works(self, c: Candidate, limit: int) -> list[Work]:
         if c.kind == "artist" and re.fullmatch(r"0x[0-9a-f]{40}", c.id):
@@ -168,25 +197,16 @@ class ArtBlocks:
             raise VendorError("not an Art Blocks project id")
         data = _graphql(self.get, ARTBLOCKS, """query($p:String!,$n:Int!){projects_metadata(where:{id:{_eq:$p}}){name artist_name}
             tokens_metadata(where:{project_id:{_eq:$p}},order_by:{invocation:asc},limit:$n)
-            {token_id invocation contract_address live_view_url preview_asset_url}}""", {"p": c.id, "n": limit})
+            {%s}}""" % self.TOKEN, {"p": c.id, "n": limit})
         project = (data.get("projects_metadata") or [{}])[0]
         name, artist = _s(project.get("name")) or c.title, _s(project.get("artist_name")) or c.artist
-        out = []
-        for t in data.get("tokens_metadata") or []:
-            source = https(t.get("live_view_url"))
-            if source:
-                out.append(Work(f"{name} #{t.get('invocation')}", source, artist, https(t.get("preview_asset_url")), "web",
-                                "evm", _s(t.get("contract_address")), _s(t.get("token_id")), "erc721"))
-        return out
+        return self._tokens(data.get("tokens_metadata"), name, artist)
 
 
 # ---------- objkt (Tezos) ----------
-class Objkt:
+class Objkt(Vendor):
     name = "objkt"
     TOKEN = "token_id name mime artifact_uri display_uri fa_contract fa{name} creators{holder{alias address}}"
-
-    def __init__(self, get: Fetch = fetch) -> None:
-        self.get = get
 
     def search(self, query: str) -> list[Candidate]:
         if query.startswith("http") or query.startswith("0x"):
@@ -199,9 +219,12 @@ class Objkt:
             return [Candidate(self.name, "collection", query, _s(f.get("name")) or query,
                               _s((f.get("creator") or {}).get("alias")), int(f.get("items") or 0))
                     for f in (data.get("fa") or [])[:1]]
+        # anyone may take any alias: only accounts that sold their own work and are not flagged,
+        # the best sellers first (an artist who never sold is still found by address)
         data = _graphql(self.get, OBJKT, """query($q:String!){
             fa(where:{name:{_ilike:$q},items:{_gt:0}},order_by:{items:desc_nulls_last},limit:8){contract name items creator{alias}}
-            holder(where:{alias:{_ilike:$q}},limit:5){address alias}}""", {"q": _like(query)})
+            holder(where:{alias:{_ilike:$q},flag:{_eq:"none"},sales_stats:{type:{_eq:"artist"}}},
+                order_by:{sales_stats_aggregate:{count:desc}},limit:5){address alias}}""", {"q": _like(query)})
         out = [Candidate(self.name, "collection", _s(f.get("contract")), _s(f.get("name")),
                          _s((f.get("creator") or {}).get("alias")), int(f.get("items") or 0))
                for f in data.get("fa") or [] if _s(f.get("contract")) and _s(f.get("name"))]
@@ -232,44 +255,45 @@ class Objkt:
 
 
 # ---------- the DP-1 feed ----------
-class Feed:
+class Feed(Vendor):
     name = "feed"
 
-    def __init__(self, get: Fetch = fetch) -> None:
-        self.get = get
+    def playlists(self, slug: str) -> list[Candidate]:
+        """Every signed playlist of a channel. The feed has no search, and a page needs the cursor of the one before."""
+        out, cursor = [], ""
+        for _ in range(5):                      # at most 500 playlists of a channel
+            page = self.get(f"{FEED}/playlists?limit=100&channel={slug}" + (f"&cursor={urllib.parse.quote(cursor)}" if cursor else ""))
+            if not isinstance(page, dict) or not isinstance(page.get("items"), list):
+                raise VendorError("feed: the list is not in its usual shape")
+            for p in page["items"]:
+                title, pid = _s(p.get("title")), _s(p.get("id"))
+                if title and re.fullmatch(r"[0-9a-f-]{36}", pid) and p.get("signatures"):
+                    out.append(Candidate(self.name, "playlist", pid, title, FEED_CHANNELS[slug],
+                                         len(p.get("items") or []), f"{FEED}/playlists/{pid}"))
+            cursor = _s(page.get("cursor"))
+            if not page.get("hasMore") or not cursor:
+                break
+        return out
 
-    def search(self, query: str) -> list[Candidate]:
+    def _channel(self, slug: str, query: str) -> list[Candidate]:
+        return [c for c in self.playlists(slug) if all(w in c.title.lower() for w in query.lower().split())]
+
+    def searches(self, query: str) -> list[Callable[[], list[Candidate]]]:
         if ADDRESS.match(query) or query.startswith("http"):
             return []
-        words, out = query.lower().split(), []
-        for slug, publisher in FEED_CHANNELS.items():
-            cursor = ""
-            for _ in range(5):                      # at most 500 playlists of a channel
-                page = self.get(f"{FEED}/playlists?limit=100&channel={slug}" + (f"&cursor={urllib.parse.quote(cursor)}" if cursor else ""))
-                if not isinstance(page, dict) or not isinstance(page.get("items"), list):
-                    raise VendorError("feed: the list is not in its usual shape")
-                for p in page["items"]:
-                    title, pid = _s(p.get("title")), _s(p.get("id"))
-                    if title and re.fullmatch(r"[0-9a-f-]{36}", pid) and all(w in title.lower() for w in words) \
-                            and p.get("signatures"):
-                        out.append(Candidate(self.name, "playlist", pid, title, publisher,
-                                             len(p.get("items") or []), f"{FEED}/playlists/{pid}"))
-                cursor = _s(page.get("cursor"))
-                if not page.get("hasMore") or not cursor:
-                    break
-        return out
+        return [lambda slug=slug: self._channel(slug, query) for slug in FEED_CHANNELS]
+
+    def search(self, query: str) -> list[Candidate]:
+        return [c for part in self.searches(query) for c in part()]
 
     def works(self, c: Candidate, limit: int) -> list[Work]:
         raise VendorError("a feed playlist is played by its URL, as its curator signed it")
 
 
 # ---------- Feral File's source resolver (Raster behind it) ----------
-class Resolver:
+class Resolver(Vendor):
     name = "resolver"
     KINDS = {"webapp": "web", "web": "web", "video": "video", "image": "image", "gif": "image", "svg": "image"}
-
-    def __init__(self, get: Fetch = fetch) -> None:
-        self.get = get
 
     def search(self, query: str) -> list[Candidate]:
         if ADDRESS.match(query) and not query.startswith("KT1"):

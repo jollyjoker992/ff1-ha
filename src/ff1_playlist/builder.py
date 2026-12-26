@@ -1,5 +1,12 @@
 """From a few words, a link or a wallet address to something an FF1 can play.
 
+`make(query)` is the whole way, the quickest first:
+
+1. the list of well-known names (`names.py`): no network, forgives a misheard name, and holds the refs to build from;
+2. every source at once (`find`), ten seconds at most;
+3. `Unsure`, with the closest names and what the sources did find, when neither gave one clear answer: choosing
+   between them needs somebody who heard the conversation.
+
 `find(query)` asks every source and ranks what they know; `build(candidate)` turns the chosen one into either
 
 - a **playlist URL**, when the feed already holds a signed DP-1 playlist for it (the curator's own document is
@@ -12,16 +19,23 @@ source (a curated, signed feed playlist; then the vendor that owns the collectio
 sees an artist across platforms), then size. For an artist found by name the builder also asks the resolver
 with that artist's wallet address, because Raster lists the works of every platform, and uses that when it
 knows more different pieces than the vendor that named the artist (many mints of one series count as one).
+
+Everything asked of the network is asked in parallel (`parallel.gather`) and given `TIMEOUT` seconds a stage. What
+has not answered by then is named among the failed, and the rest is used.
 """
 
 from __future__ import annotations
 
 import re
+import time
 import uuid
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from itertools import zip_longest
 from typing import Any
 
+from .names import Known, Match, match
+from .parallel import TIMEOUT, NotWaitedFor, gather
 from .signing import Key
 from .vendors import VENDORS, Candidate, Fetch, VendorError, Work, fetch
 
@@ -29,6 +43,7 @@ DP_VERSION = "1.1.0"
 MAX_ITEMS = 100
 DEFAULT_ITEMS = 30
 DURATION = {"web": 600, "video": 300, "image": 120, "": 300}     # seconds on screen, by kind of work
+EXACT = 4                                                        # `_match` and `_score`: the very name
 VENDOR_RANK = {"feed": 3, "artblocks": 2, "objkt": 2, "resolver": 1}
 
 
@@ -42,10 +57,21 @@ class Playlist:
     document: dict[str, Any] | None = None
     signed_by: str = ""
     skipped: tuple[str, ...] = ()             # sources that failed, so the caller can say what was not asked
+    matched: str = ""                         # the name it was taken for
+    via: str = ""                             # how that was decided: exact, part, sound (the list of names) or search
 
     def request(self) -> dict[str, Any]:
         """The `request` of the FF1's `displayPlaylist` command."""
         return {"playlistUrl": self.url} if self.url else {"dp1_call": self.document}
+
+
+class Unsure(Exception):
+    """No one clear answer. What there is to choose from, or to ask the person about."""
+
+    def __init__(self, heard: str, names: tuple[Known, ...] = (), found: list[Candidate] | None = None,
+                 failed: list[str] | None = None) -> None:
+        self.heard, self.names, self.found, self.failed = heard, names, found or [], failed or []
+        super().__init__("not sure what is meant" if self.names or self.found else "nothing found")
 
 
 def _match(query: str, text: str) -> int:
@@ -58,7 +84,7 @@ def _match(query: str, text: str) -> int:
 def _score(query: str, c: Candidate) -> tuple[int, int, int]:
     """How well it answers what was asked, then how good the source is, then how much it holds."""
     if c.extra.get("exact"):
-        best = 4
+        best = EXACT
     elif c.vendor == "resolver" or re.match(r"^(0x|tz|KT1|https://)", query):
         best = 3                               # an exact link or address is an exact answer
     elif c.kind == "artist":
@@ -68,29 +94,49 @@ def _score(query: str, c: Candidate) -> tuple[int, int, int]:
     return best, VENDOR_RANK.get(c.vendor, 0), min(c.size or 0, MAX_ITEMS)
 
 
-def find(query: str, vendors: list[str] | None = None, get: Fetch = fetch) -> tuple[list[Candidate], list[str]]:
-    """Every candidate the sources know for `query`, best first, and the sources that failed."""
+def _ask(tasks: dict[Any, Any], enough: Any = None, timeout: float = TIMEOUT) -> tuple[dict[Any, Any], list[str]]:
+    """Every task at once: the results, and one line for each vendor (the first part of a key) that gave none."""
+    results, failed = {}, {}
+    for key, result in gather(tasks, timeout, enough).items():
+        if isinstance(result, (VendorError, NotWaitedFor)):
+            failed.setdefault(key[0], f"{key[0]}: {result}")
+        elif isinstance(result, Exception):
+            raise result
+        else:
+            results[key] = result
+    return results, list(failed.values())
+
+
+def find(query: str, vendors: list[str] | None = None, get: Fetch = fetch, hurry: bool = False,
+         timeout: float = TIMEOUT) -> tuple[list[Candidate], list[str]]:
+    """Every candidate the sources know for `query`, best first, and the sources that failed. In a `hurry`, once one
+    source knows exactly that name the others get two seconds more."""
     query = (query or "").strip()
     if not 2 <= len(query) <= 300:
         raise ValueError("a name, a link or an address, 2 to 300 characters")
-    found: list[Candidate] = []
-    failed: list[str] = []
-    for name in vendors or list(VENDORS):
-        if name not in VENDORS:
-            raise ValueError(f"vendors are {', '.join(VENDORS)}")
-        try:
-            found += VENDORS[name](get).search(query)
-        except VendorError as e:
-            failed.append(f"{name}: {e}")
-    for work in [c for c in found if c.vendor == "resolver" and c.kind == "work" and c.extra.get("series")]:
-        series = work.extra["series"]          # a link to one work of a series: the series itself, where a vendor has it
-        for name in (n for n in vendors or list(VENDORS) if n != "resolver"):
-            try:
-                found += [replace(c, extra={**c.extra, "exact": "1"}) for c in VENDORS[name](get).search(series)
-                          if c.title.lower() == series.lower() and (c.vendor == "feed" or not work.artist
-                                                                    or c.artist.lower() == work.artist.lower())]
-            except VendorError as e:
-                failed.append(f"{name}: {e}")
+    names = vendors or list(VENDORS)
+    if bad := [n for n in names if n not in VENDORS]:
+        raise ValueError(f"{bad[0]} is not a vendor; they are {', '.join(VENDORS)}")
+    start = time.monotonic()
+
+    def exact(found: list[Candidate]) -> bool:
+        return any(_score(query, c)[0] >= EXACT for c in found)
+
+    answers, failed = _ask({(n, i): part for n in names for i, part in enumerate(VENDORS[n](get).searches(query))},
+                           exact if hurry else None, timeout)
+    found = [c for part in answers.values() for c in part]
+    # a link to one work of a series: the series itself, where a vendor has it
+    series = {i: c for i, c in enumerate(found) if c.vendor == "resolver" and c.kind == "work" and c.extra.get("series")}
+    if series:
+        answers, more = _ask({(n, i, j): part for i, work in series.items() for n in names if n != "resolver"
+                              for j, part in enumerate(VENDORS[n](get).searches(work.extra["series"]))},
+                             timeout=max(0.0, timeout - (time.monotonic() - start)))
+        failed += [f for f in more if f not in failed]
+        for (_, i, _), part in answers.items():
+            work = series[i]
+            found += [replace(c, extra={**c.extra, "exact": "1"}) for c in part
+                      if c.title.lower() == work.extra["series"].lower()
+                      and (c.vendor == "feed" or not work.artist or c.artist.lower() == work.artist.lower())]
     ranked = sorted((c for c in found if _score(query, c)[0] > 0), key=lambda c: _score(query, c), reverse=True)
     return ranked, failed
 
@@ -139,35 +185,117 @@ def _variety(works: list[Work]) -> int:
     return len({re.sub(r"\s*#\d+$", "", w.title).lower() for w in works})
 
 
-def build(candidate: Candidate, limit: int = DEFAULT_ITEMS, key: Key | None = None, get: Fetch = fetch) -> Playlist:
+def _artist(candidates: list[Candidate], limit: int, get: Fetch) -> tuple[list[Work], str, str, list[str]]:
+    """The works of one artist, who may have an address on several platforms: works, the ref, the name, what failed.
+
+    The addresses take turns, so one platform does not crowd out the other. The resolver's list (the same artist
+    across platforms, when Raster knows them) is used instead when it has more different pieces.
+    """
+    address = next((a for c in candidates if c.vendor != "resolver" and (a := c.extra.get("address"))), "")
+
+    def wider() -> tuple[str, str, list[Work]]:
+        resolver = VENDORS["resolver"](get)
+        for artist in resolver.artists(address)[:1]:
+            return artist.ref, artist.title, resolver.works(artist, limit)
+        return "", "", []
+
+    tasks: dict[Any, Any] = {(c.vendor, c.id): lambda c=c: VENDORS[c.vendor](get).works(c, limit) for c in candidates}
+    if address:
+        tasks["resolver", ""] = wider
+    answers, failed = _ask(tasks)
+    ref, name, more = answers.pop(("resolver", ""), ("", "", [])) if address else ("", "", [])
+    works = [w for turn in zip_longest(*answers.values()) for w in turn if w is not None][:limit]
+    if _variety(more) > _variety(works):
+        return more, ref, name, failed
+    if not works and failed:
+        raise VendorError("; ".join(failed))
+    used = [c.ref for c in candidates if answers.get((c.vendor, c.id))]
+    return works, " + ".join(used), "", failed
+
+
+def _checked(limit: int) -> int:
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_ITEMS:
         raise ValueError(f"limit is 1 to {MAX_ITEMS}")
+    return limit
+
+
+def build(candidate: Candidate, limit: int = DEFAULT_ITEMS, key: Key | None = None, get: Fetch = fetch,
+          others: tuple[Candidate, ...] = ()) -> Playlist:
+    """The playlist of a candidate. `others`: the same artist's other addresses."""
+    _checked(limit)
+    skipped: list[str] = []
     if candidate.vendor == "feed":
-        doc = get(candidate.url)
+        doc = _one("feed", lambda: get(candidate.url))
         if not isinstance(doc, dict) or not doc.get("items") or not doc.get("signatures"):
             raise VendorError("feed: that playlist is gone, empty or unsigned")
         return Playlist(str(doc.get("title") or candidate.title), candidate.ref, len(doc["items"]), url=candidate.url)
-    skipped: list[str] = []
-    works = VENDORS[candidate.vendor](get).works(candidate, limit)
-    title = candidate.title or (works[0].artist if candidate.kind == "artist" and works else "") or "Playlist"
-    source = candidate
-    address = candidate.extra.get("address", "")
-    if candidate.kind == "artist" and candidate.vendor != "resolver" and address:
-        try:                                   # the same artist across platforms, when Raster knows them
-            resolver = VENDORS["resolver"](get)
-            for artist in resolver.artists(address)[:1]:
-                wider = resolver.works(artist, limit)
-                if _variety(wider) > _variety(works):
-                    works, source = wider, replace(artist, title=artist.title or title)
-        except VendorError as e:
-            skipped.append(f"resolver: {e}")
-    if candidate.kind == "artist" or (candidate.artist and candidate.artist.lower() not in title.lower()):
-        by = candidate.artist or title
-        title = f"Works by {by}" if candidate.kind == "artist" else f"{title} by {by}"
+    if candidate.kind == "artist":
+        works, source, name, skipped = _artist([candidate, *others], limit, get)
+        by = candidate.artist or candidate.title or name or (works[0].artist if works else "")
+        title = f"Works by {by}" if by else "Playlist"
+    else:
+        works = _one(candidate.vendor, lambda: VENDORS[candidate.vendor](get).works(candidate, limit))
+        source, title = candidate.ref, candidate.title or "Playlist"
+        if candidate.artist and candidate.artist.lower() not in title.lower():
+            title = f"{title} by {candidate.artist}"
     doc = document(title, works)
     signed_by = ""
     if key is not None:
         doc["curators"] = [{"name": "ff1-playlist", "key": key.did}]
         doc = key.sign(doc, "curator")
         signed_by = key.did
-    return Playlist(title, source.ref, len(doc["items"]), document=doc, signed_by=signed_by, skipped=tuple(skipped))
+    return Playlist(title, source, len(doc["items"]), document=doc, signed_by=signed_by, skipped=tuple(skipped))
+
+
+def _one(vendor: str, task: Any) -> Any:
+    """One thing asked, within the time a stage has."""
+    answers, failed = _ask({(vendor,): task})
+    if failed:
+        raise VendorError(failed[0])
+    return answers[vendor,]
+
+
+def candidates(known: Known) -> list[Candidate]:
+    """What an entry of the list of names is built from, the best first."""
+    out = []
+    for c in map(parse_ref, known.refs):
+        artist = known.name if known.kind == "artist" else "" if c.vendor == "feed" else known.by
+        out.append(replace(c, title=known.name, artist=artist, extra={"address": c.id} if c.kind == "artist" else {}))
+    return out
+
+
+def build_known(known: Known, limit: int = DEFAULT_ITEMS, key: Key | None = None, get: Fetch = fetch) -> Playlist:
+    """An entry of the list of names, without a search: an artist from all their addresses, anything else from the
+    first ref that still answers."""
+    first, *rest = candidates(known)
+    if first.kind == "artist":
+        return build(first, limit, key, get, others=tuple(rest))
+    skipped: list[str] = []
+    for c in (first, *rest):
+        try:
+            p = build(c, limit, key, get)
+            return replace(p, skipped=(*skipped, *p.skipped))
+        except VendorError as e:
+            skipped.append(str(e))
+    raise VendorError("; ".join(skipped))
+
+
+def make(query: str, limit: int = DEFAULT_ITEMS, key: Key | None = None, get: Fetch = fetch,
+         names: tuple[Known, ...] | None = None) -> Playlist:
+    """What was asked for, as a playlist; `Unsure` when that is not one clear thing."""
+    _checked(limit)
+    heard: Match = match(query, names)
+    skipped: list[str] = []
+    if heard.known:
+        try:
+            p = build_known(heard.known, limit, key, get)
+            return replace(p, matched=heard.known.name, via=heard.how)
+        except VendorError as e:               # the list is older than the sources: search, by the right name
+            skipped.append(str(e))
+            query = heard.known.name
+    found, failed = find(query, get=get, hurry=True)
+    failed = [*skipped, *failed]
+    if not found or (heard.close and _score(query, found[0])[0] < EXACT):
+        raise Unsure(query, heard.close, found, failed)   # a loose hit is no better than the names it sounds like
+    p = build(found[0], limit, key, get)
+    return replace(p, matched=found[0].title, via="search", skipped=(*failed, *p.skipped))

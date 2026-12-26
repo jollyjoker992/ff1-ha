@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ff1-lan"
-version = "0.4.0"
+version = "0.5.0"
 description = "The Feral File FF1 at home: a client of its LAN interface, a Home Assistant integration, and a DP-1 playlist builder"
 requires-python = ">=3.12"
 dependencies = ["aiohttp>=3.9"]
@@ -19,6 +19,9 @@ ff1-playlist = "ff1_playlist.__main__:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+ff1_playlist = ["names.json"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

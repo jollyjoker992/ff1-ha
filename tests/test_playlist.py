@@ -1,19 +1,25 @@
 """The playlist builder against canned answers of the four sources (made-up works), and the signing contract
 against a playlist the public DP-1 feed signed."""
 
+import gzip
+import io
 import json
 import sys
 import tempfile
+import threading
+import time
 import unittest
 import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src")]
 
 from ff1_playlist import builder as B  # noqa: E402
-from ff1_playlist import signing  # noqa: E402
+from ff1_playlist import names as N  # noqa: E402
+from ff1_playlist import parallel, signing  # noqa: E402
 from ff1_playlist import vendors as V  # noqa: E402
 from ff1_playlist.__main__ import main  # noqa: E402
 
@@ -22,17 +28,26 @@ PROJECT = "0x" + "cd" * 20 + "-7"
 FEED_ID = "11111111-2222-3333-4444-555555555555"
 
 
+def tokens(n: int) -> list[dict]:
+    return [{"token_id": str(7000000 + i), "invocation": i, "contract_address": PROJECT[:42],
+             "live_view_url": f"https://generator.artblocks.io/1/{PROJECT[:42]}/{7000000 + i}",
+             "preview_asset_url": f"https://media-proxy.artblocks.io/1/{i}.png"} for i in range(n)]
+
+
 class Sources:
     """A stand-in for `vendors.fetch`: answers as each source does, records what was asked, can be down."""
 
     def __init__(self) -> None:
         self.calls: list[str] = []
         self.down: set[str] = set()
+        self.hangs: set[str] = set()
         self.raster_works = 5
 
     def __call__(self, url, body=None, timeout=30):
         host = urllib.parse.urlsplit(url).hostname
         self.calls.append(url)
+        if host in self.hangs:
+            time.sleep(5)
         if host in self.down:
             raise V.VendorError(f"{host}: down")
         if url.startswith(V.FEED + "/playlists?"):
@@ -47,12 +62,9 @@ class Sources:
             q, v = body["query"], body["variables"]
             projects = [{"id": PROJECT, "name": "Drift", "artist_name": "Ada Example", "artist_address": ARTIST, "invocations": 300}]
             if "tokens_metadata" in q:
-                return {"data": {"projects_metadata": projects, "tokens_metadata": [
-                    {"token_id": str(7000000 + i), "invocation": i, "contract_address": PROJECT[:42],
-                     "live_view_url": f"https://generator.artblocks.io/1/{PROJECT[:42]}/{7000000 + i}",
-                     "preview_asset_url": f"https://media-proxy.artblocks.io/1/{i}.png"} for i in range(v["n"])]}}
+                return {"data": {"projects_metadata": projects, "tokens_metadata": tokens(v["n"])}}
             if "artist_address:{_eq" in q.replace(" ", ""):
-                return {"data": {"projects_metadata": projects if v["a"] == ARTIST else []}}
+                return {"data": {"projects_metadata": [{**projects[0], "tokens": tokens(v["n"])}] if v["a"] == ARTIST else []}}
             term = v["q"].strip("%").lower()
             return {"data": {"projects_metadata": projects if term in "drift" or term in "ada example" else []}}
         if host == "data.objkt.com":
@@ -182,6 +194,126 @@ class Building(unittest.TestCase):
                 V.fetch(url)
         self.assertEqual(V.HOSTS, {"feed.feralfile.com", "data.artblocks.io", "data.objkt.com",
                                    "ff-source-resolver-service.feral-file.workers.dev"})
+
+
+LIST = (N.Known("Drift", "playlist", "Art Blocks", (f"feed:playlist:{FEED_ID}", f"artblocks:collection:{PROJECT}")),
+        N.Known("Ada Example", "artist", "", (f"artblocks:artist:{ARTIST}", "objkt:artist:tz1" + "A" * 33), ("eda example",)),
+        N.Known("Ada Other", "artist", "", ("objkt:artist:tz1" + "B" * 33,)),
+        N.Known("William Mapan", "artist", "", ("objkt:artist:tz1" + "C" * 33,)))
+
+
+class Names(unittest.TestCase):
+    def named(self, text, entries=None):
+        m = N.match(text, entries)
+        return (m.known.name if m.known else None, m.how)
+
+    def test_a_name_said_well_or_badly_finds_its_entry(self):
+        for heard, name, how in (("drift", "Drift", "exact"), ("ADA  exámple!", "Ada Example", "exact"),
+                                 ("eda example", "Ada Example", "exact"), ("mapan", "William Mapan", "part"),
+                                 ("ada exemple", "Ada Example", "sound"), ("play works by ada example", "Ada Example", "exact"),
+                                 ("mở tranh của Ada Example", "Ada Example", "exact"), ("drift by art blocks", "Drift", "exact")):
+            self.assertEqual(self.named(heard, LIST), (name, how), heard)
+
+    def test_what_is_not_sure_is_not_guessed(self):
+        for heard in ("ada", "william tan", "william", "picasso", "x", "", "https://drift", ARTIST):
+            self.assertIsNone(self.named(heard, LIST)[0], heard)
+        self.assertEqual({k.name for k in N.match("ada", LIST).close}, {"Ada Example", "Ada Other"})
+
+    def test_the_list_as_shipped(self):
+        """Every entry is found by its own name and every ref can be built from; what a recogniser writes is found."""
+        spelled = [N.squash(n) for k in N.known() for n in (k.name, *k.aliases)]
+        self.assertEqual(len(spelled), len(set(spelled)))
+        self.assertGreater(len(N.known()), 1000)
+        for k in N.known():
+            self.assertIn(k.kind, ("artist", "collection", "playlist"))
+            self.assertTrue(B.candidates(k), k.name)
+        for heard, name in (("tyler hops", "Tyler Hobbs"), ("zan can", "zancan"), ("dmitry churniak", "Dmitri Cherniak"),
+                            ("refik anadole", "Refik Anadol"), ("sophia crespo", "Sofia Crespo"), ("fidensa", "Fidenza"),
+                            ("chromey squiggle", "Chromie Squiggle"), ("kim ass and dorf", "Kim Asendorf")):
+            self.assertEqual(self.named(heard)[0], name, heard)
+        for heard in ("picasso", "claude monet", "beeple", "tyler", "anna"):
+            self.assertIsNone(self.named(heard)[0], heard)
+
+
+class Making(unittest.TestCase):
+    def setUp(self):
+        self.src = Sources()
+
+    def test_a_known_name_needs_no_search(self):
+        p = B.make("drift", get=self.src, names=LIST)
+        self.assertEqual((p.url, p.matched, p.via), (f"{V.FEED}/playlists/{FEED_ID}", "Drift", "exact"))
+        self.assertEqual(len(self.src.calls), 1)
+
+    def test_a_known_artist_is_built_from_all_their_addresses_in_turn(self):
+        self.src.raster_works = 0
+        p = B.make("ada exemple", limit=5, get=self.src, names=LIST)
+        self.assertEqual((p.title, p.matched, p.via), ("Works by Ada Example", "Ada Example", "sound"))
+        self.assertEqual([i["title"] for i in p.document["items"]], ["Drift #0", "Tide", "Drift #1", "Drift #2", "Drift #3"])
+        self.src.down = {"data.objkt.com"}
+        p = B.make("ada example", limit=5, get=self.src, names=LIST)
+        self.assertEqual((p.source, p.works, len(p.skipped)), (f"artblocks:artist:{ARTIST}", 5, 1))
+
+    def test_a_known_playlist_that_is_gone_is_built_from_the_next_ref(self):
+        self.src.down = {"feed.feralfile.com"}
+        p = B.make("drift", limit=3, get=self.src, names=LIST)
+        self.assertEqual((p.source, p.title, p.works), (f"artblocks:collection:{PROJECT}", "Drift by Art Blocks", 3))
+
+    def test_an_unknown_name_is_searched_for(self):
+        p = B.make("tides", get=self.src, names=())
+        self.assertEqual((p.matched, p.via, p.works), ("Tides", "search", 1))
+
+    def test_not_sure_gives_the_choice_back_and_builds_nothing(self):
+        with self.assertRaises(B.Unsure) as e:
+            B.make("ada", get=self.src, names=LIST)
+        self.assertEqual({k.name for k in e.exception.names}, {"Ada Example", "Ada Other"})
+        self.assertTrue(e.exception.found)
+        with self.assertRaises(B.Unsure) as e:
+            B.make("qwertyzzz", get=self.src, names=LIST)
+        self.assertEqual((str(e.exception), e.exception.found), ("nothing found", []))
+
+
+class Parallel(unittest.TestCase):
+    def test_everything_runs_at_once_and_a_hanging_source_costs_only_its_own_answer(self):
+        together = threading.Barrier(3, timeout=2)           # passes only if all three are running
+        self.assertEqual(parallel.gather({i: (lambda: together.wait() >= 0) for i in range(3)}, 2), {i: True for i in range(3)})
+        src = Sources()
+        src.hangs = {"data.objkt.com"}
+        start = time.monotonic()
+        found, failed = B.find("drift", get=src, timeout=0.3)
+        self.assertLess(time.monotonic() - start, 2)
+        self.assertEqual([c.vendor for c in found], ["feed", "artblocks"])
+        self.assertEqual([f.split(":")[0] for f in failed], ["objkt"])
+
+    def test_a_good_answer_shortens_the_wait(self):
+        start = time.monotonic()
+        out = parallel.gather({"slow": lambda: time.sleep(5), "good": lambda: 1}, 4, enough=lambda r: r == 1, settle=0.1)
+        self.assertLess(time.monotonic() - start, 2)
+        self.assertEqual((out["good"], type(out["slow"])), (1, parallel.NotWaitedFor))
+
+    def test_a_request_is_over_in_time_even_when_the_answer_trickles(self):
+        class Trickle:
+            headers: dict = {}
+            __enter__ = lambda s: s                          # noqa: E731
+            __exit__ = lambda *a: None                       # noqa: E731
+
+            def read1(self, n):
+                time.sleep(0.02)
+                return b" "
+
+        with mock.patch.object(V.urllib.request, "urlopen", lambda *a, **k: Trickle()):
+            with self.assertRaisesRegex(V.VendorError, "no answer"):
+                V.fetch(V.FEED + "/playlists", timeout=0.1)
+
+    def test_a_packed_answer_is_unpacked_up_to_the_cap(self):
+        def packed(data):
+            class Reply(io.BytesIO):
+                headers = {"Content-Encoding": "gzip"}
+            return mock.patch.object(V.urllib.request, "urlopen", lambda *a, **k: Reply(gzip.compress(data)))
+        big = json.dumps(["x" * 1000] * 500)
+        with packed(big.encode()):
+            self.assertEqual(V.fetch(V.FEED), json.loads(big))
+        with packed(b" " * (V.MAX_BYTES + 10)), self.assertRaisesRegex(V.VendorError, "too large"):
+            V.fetch(V.FEED)
 
 
 class Signing(unittest.TestCase):

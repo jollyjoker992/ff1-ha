@@ -1,9 +1,15 @@
 """Build a playlist for an FF1 from public art sources. Output is JSON.
 
+    python -m ff1_playlist build "<what was heard>" [--limit N] [--out FILE]
+        the quickest way to one playlist: the list of well-known names (forgives a misheard one), then the sources, all
+        at once: {"request": ...} is what the FF1's displayPlaylist takes. When it is not sure it builds nothing and
+        answers {"error", "names", "candidates"}: say one of `names` again, or build a candidate by its ref
+    python -m ff1_playlist match "<what was heard>"
+        that name in the list, or the closest ones; no network
+    python -m ff1_playlist names [--kind artist|collection|playlist]
+        the list itself
     python -m ff1_playlist find "<artist, collection, link or wallet address>" [--vendor NAME ...]
         what the sources know, best first: each with a `ref` to build from
-    python -m ff1_playlist build "<the same>" [--limit N] [--out FILE]
-        the best match, built: {"request": ...} is what the FF1's displayPlaylist takes
     python -m ff1_playlist build --ref vendor:kind:id [--limit N] [--out FILE]
         one candidate of `find`, by its ref
     python -m ff1_playlist key
@@ -24,13 +30,22 @@ import os
 import sys
 from pathlib import Path
 
-from .builder import DEFAULT_ITEMS, MAX_ITEMS, build, find, parse_ref
+from .builder import DEFAULT_ITEMS, MAX_ITEMS, Unsure, build, find, make, parse_ref
+from .names import Known, known, match
 from .signing import Key, SigningError, verify
-from .vendors import VENDORS, VendorError
+from .vendors import VENDORS, Candidate, VendorError
 
 
 def key_path() -> Path:
     return Path(os.environ.get("FF1_PLAYLIST_KEY") or Path.home() / ".config/ff1-playlist/key")
+
+
+def _name(k: Known) -> dict:
+    return {"name": k.name, "kind": k.kind, **({"by": k.by} if k.by else {})}
+
+
+def _candidate(c: Candidate) -> dict:
+    return {"ref": c.ref, "vendor": c.vendor, "kind": c.kind, "title": c.title, "artist": c.artist, "works": c.size}
 
 
 def run(args: argparse.Namespace) -> dict:
@@ -38,22 +53,34 @@ def run(args: argparse.Namespace) -> dict:
         return {"did": Key.at(key_path()).did, "file": str(key_path())}
     if args.cmd == "verify":
         return {"signatures": verify(json.loads(Path(args.file).read_text()))}
+    if args.cmd == "names":
+        return {"names": [_name(k) for k in known() if args.kind in (None, k.kind)]}
+    if args.cmd == "match":
+        m = match(args.query)
+        return {"match": {**_name(m.known), "refs": m.known.refs} if m.known else None, "how": m.how,
+                "names": [_name(k) for k in m.close]}
     if args.cmd == "find":
         found, failed = find(args.query, args.vendor)
-        return {"candidates": [{"ref": c.ref, "vendor": c.vendor, "kind": c.kind, "title": c.title, "artist": c.artist,
-                                "works": c.size} for c in found[:20]], "failed": failed}
+        return {"candidates": [_candidate(c) for c in found[:20]], "failed": failed}
+    if not args.ref and not args.query:
+        raise ValueError("build needs a query or --ref")
     failed: list[str] = []
+    key = None if args.unsigned else Key.at(key_path())
     if args.ref:
-        candidate = parse_ref(args.ref)
-    elif args.query:
-        found, failed = find(args.query, args.vendor)
+        playlist = build(parse_ref(args.ref), args.limit, key)
+    elif args.vendor:                         # only these sources: the list of names is not one of them
+        found, failed = find(args.query, args.vendor, hurry=True)
         if not found:
             return {"error": "nothing found", "failed": failed}
-        candidate = found[0]
+        playlist = build(found[0], args.limit, key)
     else:
-        raise ValueError("build needs a query or --ref")
-    playlist = build(candidate, args.limit, None if args.unsigned else Key.at(key_path()))
-    out = {"title": playlist.title, "from": playlist.source, "works": playlist.works, "signed_by": playlist.signed_by,
+        try:
+            playlist = make(args.query, args.limit, key)
+        except Unsure as e:
+            return {"error": str(e), "heard": e.heard, "names": [_name(k) for k in e.names],
+                    "candidates": [_candidate(c) for c in e.found[:8]], "failed": e.failed}
+    out = {"title": playlist.title, **({"matched": playlist.matched, "via": playlist.via} if playlist.via else {}),
+           "from": playlist.source, "works": playlist.works, "signed_by": playlist.signed_by,
            "failed": [*failed, *playlist.skipped], "request": playlist.request()}
     if args.out:
         Path(args.out).write_text(json.dumps(playlist.request(), ensure_ascii=False))
@@ -72,6 +99,8 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--limit", type=int, default=DEFAULT_ITEMS, help=f"works to include, up to {MAX_ITEMS}")
     b.add_argument("--out")
     b.add_argument("--unsigned", action="store_true")
+    sub.add_parser("match").add_argument("query")
+    sub.add_parser("names").add_argument("--kind", choices=["artist", "collection", "playlist"])
     for s in (f, b):
         s.add_argument("--vendor", action="append", choices=list(VENDORS))
     sub.add_parser("key")

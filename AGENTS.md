@@ -28,6 +28,11 @@ A client of the Feral File FF1's LAN interface and a Home Assistant integration.
   owner, then a line there and a test.
 - From the feed, only the channels in `FEED_CHANNELS` and only signed playlists: anyone may publish to it.
 - A work's `source` is https, or `ipfs://` through the gateway, or the work is left out (`vendors.https`).
+- `make`: the list of names first, then the sources in parallel, then `Unsure`. Never guess when neither is sure.
+  Every network stage goes through `parallel.gather` and its 10 seconds.
+- `names.json` is made by `tools/make_names.py`, never edited by hand; what people say or a recogniser writes goes in
+  its `ALIASES`. An artist's ref is an address Art Blocks, Feral File or objkt's sales vouch for, never an objkt
+  alias alone (impostors). Only that tool, run by hand, may read feralfile.com.
 - Standard library only, so an assistant's container runs it as it is; `cryptography` only for signing.
 - The signing contract is dp1-js's (`signing.py`); `tests/data/feed-signed.json`, a playlist the public feed
   signed, must keep verifying. The key file is never printed, logged or committed.

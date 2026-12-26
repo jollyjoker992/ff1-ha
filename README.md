@@ -46,6 +46,8 @@ itself, with its device id and name.
 ## The playlist builder
 
 ```sh
+python -m ff1_playlist match "tyler hops"          # the well-known name that is meant; no network
+python -m ff1_playlist names --kind artist         # all of them
 python -m ff1_playlist find "tyler hobbs"          # what the sources know, best first
 python -m ff1_playlist build "fidenza"             # -> {"request": {"playlistUrl": ...}}: Art Blocks' own signed playlist
 python -m ff1_playlist build "tyler hobbs" --limit 20   # -> {"request": {"dp1_call": {...}}}: built and signed here
@@ -56,12 +58,26 @@ python -m ff1_playlist build "tyler hobbs" --limit 20   # -> {"request": {"dp1_c
 | The DP-1 feed (`feed.feralfile.com`) | playlists curated and signed by Feral File, Art Blocks and objkt, by title; only those three channels, because anyone may publish to the feed | none |
 | Art Blocks (`data.artblocks.io`) | projects by name or artist, and their mints | none |
 | objkt (`data.objkt.com`) | Tezos collections and artists by name or address | none |
-| Feral File's source resolver | what a link names; an artist's works across platforms, by wallet address (it reads Raster, whose own API needs a key) | none today |
+| Feral File's source resolver | what a link names; an artist's works across platforms, by wallet address (it reads Raster, whose own API needs a key) | refused today, see below |
 
-It asks all four and takes the best: an exact title before a partial one, a curated and signed feed playlist
+`build` with a name goes the quickest way that gives one clear answer:
+
+1. **The list of well-known names** (`src/ff1_playlist/names.json`: over 1,200 artists, collections and curated
+   playlists of Feral File, Art Blocks and objkt). Milliseconds, and it forgives what a voice assistant writes
+   ("tyler hops", "zan can"). An entry holds the refs to build from, so nothing is searched.
+2. **The sources, all at once**, ten seconds at most. Once one knows exactly that name, the others get two more.
+3. **Neither is sure**: nothing is built, and the answer is `error` with the closest `names` and the `candidates`
+   the sources gave, for an assistant (or a person) to choose from.
+
+`python tools/make_names.py` makes the list again. Its artists are pinned to addresses that Art Blocks or Feral File
+give, or to objkt's best sellers: on objkt anyone may take any name, and famous ones have dozens of impostors. For
+the same reason a search by name there finds only accounts that sold their own work and were not flagged.
+
+A search takes the best of all four: an exact title before a partial one, a curated and signed feed playlist
 (played by its URL, untouched) before a list built here, the collection's own platform before the rest. For an
 artist found by name it asks the resolver with that artist's address and uses Raster's list when it holds more
-different pieces. A source that is down is named in `failed` and the others still answer. Nothing but these
+different pieces. A source that is down or slow (10 seconds a
+stage) is named in `failed` and the others still answer. Nothing but these
 four hosts is ever fetched, and only `https` (or `ipfs://` through a gateway) sources reach a playlist.
 
 A built playlist follows DP-1 v1.1.0 (`dpVersion`, `title`, `items` with `source`, `duration`, `license`,
@@ -71,8 +87,8 @@ canonical form plus a newline, Ed25519 over that digest, `kid` a `did:key`. The 
 own). The builder never talks to an FF1: `request` is what the device's `displayPlaylist` takes, sent by
 whatever controls the device (`Ff1Client.show_playlist`, or a gateway in front of it).
 
-What this does not close: the resolver answers without a key today but its code expects one from its clients,
-so that may change (the other three then still work, without the cross-platform artist lists); a work's
+What this does not close: as of December 2026 the resolver refuses this client (`CLIENT_OUT_OF_DATE`), so a link to
+a work and Raster's cross-platform lists do not work until Feral File lets it in (the other three do); a work's
 `source` is whatever the vendor recorded, on any https host; a built playlist is not published anywhere.
 
 ### Why not ff-cli

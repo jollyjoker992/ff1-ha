@@ -17,21 +17,30 @@ and the tool that controls the FF1 in this deployment sends it.
 | `resolver` | what a link names, and an artist's works across platforms (through Raster) | a link to a work or series, or an artist's wallet address |
 
 ```sh
+ff1-playlist build "<what was heard>" [--limit 30]            # first, always: seconds, and it corrects misheard names
+ff1-playlist names [--kind artist|collection|playlist]        # the well-known names it corrects to
 ff1-playlist find "<artist, collection, link or address>"     # what the sources know, best first
-ff1-playlist build "<the same>" [--limit 30]                  # the best match, built
 ff1-playlist build --ref <vendor:kind:id> [--limit 30]        # one line of `find`, by its ref
 ```
 
 ## How to use it
 
-1. **Know what was asked.** A name can be an artist or a collection; the tool tries both in every source and
-   ranks them: a title that matches exactly first, a curated and signed feed playlist before a list built
-   here, the collection's own platform before the rest.
-2. **When the request is clear, `build` it directly** with the person's words. Its answer says what it chose
-   (`title`, `from`, `works`): tell the person that in one line ("Fidenza, 8 works, Art Blocks' own playlist").
-3. **When it could mean several things** (a common word, an artist with many series, two artists of one
-   name), run `find`, show the top few (title, artist, source, number of works) and build the `ref` they pick.
-   Don't guess between two different artists.
+1. **Run `build` first, at once, with the name as it was heard.** Do not correct it, look it up or run `find` before:
+   the tool knows over 1,200 artists, collections and curated playlists by heart and forgives what speech recognition
+   does to them ("tyler hops" is Tyler Hobbs). A name it does not know it searches for in every source, ten seconds
+   at most.
+2. **It answers with a `request`**: hand it to the FF1 tool, and say in one line what it chose (`matched`, `title`,
+   `works`): "Fidenza, 8 works, Art Blocks' own playlist". Saying the name matters when `via` is `sound` or `part`:
+   it was corrected, and the person can object.
+3. **It answers `not sure what is meant`**: now it is your turn. `names` are the well-known names that sound closest,
+   `candidates` what the sources found.
+   - One of them is plainly what the person meant (by sound, or by what was said before): `build` that `name`, or
+     `build --ref` that `ref`.
+   - You know the name behind a badly heard one although it is not listed: `build` once more with the right spelling.
+   - Otherwise ask, with two or three of them. Don't guess between two different artists, and don't offer a name that
+     only looks a little alike.
+
+   Use `find` only when the person asks what there is.
 4. **Nothing found** is an answer: say so and name what was tried. Never invent a title, and never build from
    a URL of your own making; a link must come from the person.
 5. Hand `request` to the FF1 tool unchanged. Do not edit a built playlist: it is signed, and an edit breaks
@@ -44,6 +53,8 @@ ff1-playlist build --ref <vendor:kind:id> [--limit 30]        # one line of `fin
   `signed_by`). With `--out FILE` the request goes to that file instead.
 - `works` is how many it holds; `--limit` is 1 to 100 (default 30). For an artist, the works come from every
   platform Raster knows when it knows more different pieces than the source that named the artist.
+- `via` is how the name was decided: `exact`, `part` (a surname), `sound` (misheard), or `search` (not a well-known
+  name; found in a source). An artist found by `search` on objkt is an account of that name, not a checked identity.
 - `failed` names a source that did not answer. The result is still good; mention it only if nothing was found.
 - Each work plays for a while and the next follows: about 10 minutes for live code, 5 for video, 2 for a
   still. The FF1's own settings (its content policy, set by its owner) may skip a work.
