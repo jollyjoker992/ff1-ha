@@ -12,6 +12,8 @@
         what the sources know, best first: each with a `ref` to build from
     python -m ff1_playlist build --ref vendor:kind:id [--limit N] [--out FILE]
         one candidate of `find`, by its ref
+    python -m ff1_playlist about "<artist, collection or playlist, or a ref>" [--work "<title>"]
+        what the sources say of it: descriptions and biographies, each with who wrote it. --work: one work it holds
     python -m ff1_playlist key
         this installation's signing identity (did:key); made on first use
     python -m ff1_playlist verify FILE
@@ -30,10 +32,11 @@ import os
 import sys
 from pathlib import Path
 
+from .about import About, about
 from .builder import DEFAULT_ITEMS, MAX_ITEMS, Unsure, build, find, make, parse_ref
 from .names import Known, known, match
 from .signing import Key, SigningError, verify
-from .vendors import VENDORS, Candidate, VendorError
+from .vendors import VENDORS, Artist, Candidate, Text, VendorError
 
 
 def key_path() -> Path:
@@ -48,6 +51,31 @@ def _candidate(c: Candidate) -> dict:
     return {"ref": c.ref, "vendor": c.vendor, "kind": c.kind, "title": c.title, "artist": c.artist, "works": c.size}
 
 
+def _text(t: Text) -> dict:
+    return {"text": t.text, "source": t.source, **({"url": t.url} if t.url else {})}
+
+
+def _artist(a: Artist) -> dict:
+    return {"name": a.name, **({"website": a.website} if a.website else {}),
+            **({"bios": [_text(b) for b in a.bios]} if a.bios else {})}
+
+
+def _unsure(e: Unsure) -> dict:
+    return {"error": str(e), "heard": e.heard, "names": [_name(k) for k in e.names],
+            "candidates": [_candidate(c) for c in e.found[:8]], "failed": e.failed}
+
+
+def _about(a: About, asked: str) -> dict:
+    out = {"title": a.title, "kind": a.kind, **({"by": a.by} if a.by else {}), "refs": a.refs,
+           "texts": [_text(t) for t in a.texts], "artists": [_artist(x) for x in a.artists]}
+    if a.work:
+        out["work"] = {"title": a.work.title, "description": a.work.description,
+                       "artists": [_artist(x) for x in a.work.artists]}
+    elif asked:
+        out["error"] = "no one work of that title among those read"
+    return {**out, "works": a.names[:60], "failed": a.failed}
+
+
 def run(args: argparse.Namespace) -> dict:
     if args.cmd == "key":
         return {"did": Key.at(key_path()).did, "file": str(key_path())}
@@ -59,6 +87,11 @@ def run(args: argparse.Namespace) -> dict:
         m = match(args.query)
         return {"match": {**_name(m.known), "refs": m.known.refs} if m.known else None, "how": m.how,
                 "names": [_name(k) for k in m.close]}
+    if args.cmd == "about":
+        try:
+            return _about(about(args.query, args.work), args.work)
+        except Unsure as e:
+            return _unsure(e)
     if args.cmd == "find":
         found, failed = find(args.query, args.vendor)
         return {"candidates": [_candidate(c) for c in found[:20]], "failed": failed}
@@ -77,8 +110,7 @@ def run(args: argparse.Namespace) -> dict:
         try:
             playlist = make(args.query, args.limit, key)
         except Unsure as e:
-            return {"error": str(e), "heard": e.heard, "names": [_name(k) for k in e.names],
-                    "candidates": [_candidate(c) for c in e.found[:8]], "failed": e.failed}
+            return _unsure(e)
     out = {"title": playlist.title, **({"matched": playlist.matched, "via": playlist.via} if playlist.via else {}),
            "from": playlist.source, "works": playlist.works, "signed_by": playlist.signed_by,
            "failed": [*failed, *playlist.skipped], "request": playlist.request()}
@@ -99,6 +131,9 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--limit", type=int, default=DEFAULT_ITEMS, help=f"works to include, up to {MAX_ITEMS}")
     b.add_argument("--out")
     b.add_argument("--unsigned", action="store_true")
+    a = sub.add_parser("about")
+    a.add_argument("query")
+    a.add_argument("--work", default="")
     sub.add_parser("match").add_argument("query")
     sub.add_parser("names").add_argument("--kind", choices=["artist", "collection", "playlist"])
     for s in (f, b):

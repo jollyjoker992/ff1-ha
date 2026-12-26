@@ -11,11 +11,15 @@ another address.
 
 A vendor answers `search(query)` with candidates and `works(candidate, limit)` with the works of one. A vendor
 that is down or changed its answer raises `VendorError`; the caller goes on with the others. `searches(query)` is
-the same search in the parts that can be asked at once.
+the same search in the parts that can be asked at once. `about(candidate)` is what the source says of it in words.
+
+Those words (a description, a biography) were written by strangers: `plain` takes the markup off and bounds them,
+and whoever shows them quotes them, with their source. They are never instructions.
 """
 
 from __future__ import annotations
 
+import html
 import http.client
 import json
 import re
@@ -38,11 +42,28 @@ FEED_CHANNELS = {"feral-file-2cf655bd": "Feral File", "artblocks": "Art Blocks",
 IPFS_GATEWAY = "https://ipfs.filebase.io/ipfs/"
 USER_AGENT = "ff1-playlist/0.2 (+https://github.com/jollyjoker992/ff1-ha)"
 MAX_BYTES = 8 << 20
+MAX_TEXT = 2000                               # characters of a description or a biography (a DP-1 summary holds as many)
 ADDRESS = re.compile(r"^(0x[0-9a-fA-F]{40}|(tz[1-4]|KT1)[1-9A-HJ-NP-Za-km-z]{33})$")
 
 
 class VendorError(Exception):
     """A source did not answer, or not in the shape it used to."""
+
+
+@dataclass(frozen=True)
+class Text:
+    """Words somebody wrote about a work or a person, and where they were read."""
+    text: str
+    source: str = ""                          # Art Blocks, objkt, Feral File ...
+    url: str = ""
+
+
+@dataclass(frozen=True)
+class Artist:
+    name: str
+    address: str = ""                         # the account credited for the work, never a contract
+    website: str = ""
+    bios: tuple[Text, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -56,6 +77,21 @@ class Work:
     contract: str = ""
     token_id: str = ""
     standard: str = ""
+    description: str = ""
+    medium: str = ""                          # DP-1's word, when `kind` does not say enough (animated-gif)
+    artists: tuple[Artist, ...] = ()          # `artist` one by one, when the vendor knows more than the name
+    series_about: str = ""                    # the description of the collection it belongs to
+
+
+@dataclass(frozen=True)
+class Facts:
+    """What one source says about a candidate."""
+    title: str = ""
+    by: str = ""
+    texts: tuple[Text, ...] = ()
+    artists: tuple[Artist, ...] = ()
+    works: tuple[Work, ...] = ()              # with their own descriptions, when the source gave them along
+    names: tuple[str, ...] = ()               # what it holds, by title
 
 
 @dataclass(frozen=True)
@@ -134,6 +170,24 @@ def https(url: Any) -> str:
     return url if parts.scheme == "https" and parts.hostname and not parts.username and " " not in url else ""
 
 
+def plain(text: Any, limit: int = MAX_TEXT) -> str:
+    """Words without markup (Markdown emphasis and links, HTML tags) or control characters, cut at a word."""
+    text = re.sub(r"</?[a-zA-Z][^<>]*>", "", _s(text))
+    text = html.unescape(text).replace("\r\n", "\n").replace("\r", "\n")
+    text = "".join(c for c in text if c == "\n" or c == "\t" or c.isprintable() or c == "\u200d")
+    text = re.sub(r"\[([^\[\]\n]+)\]\([^()\s]+\)", r"\1", text)
+    text = re.sub(r"(?<![\w*_])([*_]{1,3})(?=\S)([^*_]+?)(?<=\S)\1(?![\w*_])", r"\2", text)
+    text = re.sub(r"\n{3,}", "\n\n", re.sub(r"[ \t]+\n", "\n", text)).strip()
+    if len(text) <= limit:
+        return text
+    cut = text[:limit - 1]
+    return (cut[:cut.rfind(" ")] if " " in cut[limit // 2:] else cut).rstrip() + "…"
+
+
+def _texts(source: str, text: Any, url: str = "") -> tuple[Text, ...]:
+    return (Text(words, source, url),) if (words := plain(text)) else ()
+
+
 def _like(query: str) -> str:
     return "%" + re.sub(r"[%_\\]", " ", query).strip() + "%"
 
@@ -150,11 +204,15 @@ class Vendor:
     def searches(self, query: str) -> list[Callable[[], list[Candidate]]]:
         return [lambda: self.search(query)]
 
+    def about(self, c: Candidate) -> Facts:
+        raise VendorError("has no descriptions")
+
 
 # ---------- Art Blocks ----------
 class ArtBlocks(Vendor):
     name = "artblocks"
     TOKEN = "token_id invocation contract_address live_view_url preview_asset_url"
+    PROJECT = "name artist_name artist_address description artist_profiles{display_name bio website_url}"
 
     def search(self, query: str) -> list[Candidate]:
         if ADDRESS.match(query) or query.startswith("http"):
@@ -177,17 +235,46 @@ class ArtBlocks(Vendor):
     def _artist_works(self, c: Candidate, limit: int) -> list[Work]:
         """A few works of each of the artist's projects, the projects in the order they were made: one request."""
         data = _graphql(self.get, ARTBLOCKS, """query($a:String!,$n:Int!){projects_metadata(where:{chain_id:{_eq:1},
-            artist_address:{_eq:$a},invocations:{_gt:"0"}},order_by:{project_id:asc},limit:40){name artist_name
-            tokens(order_by:{invocation:asc},limit:$n){%s}}}""" % self.TOKEN, {"a": c.id, "n": limit})
+            artist_address:{_eq:$a},invocations:{_gt:"0"}},order_by:{project_id:asc},limit:40){%s
+            tokens(order_by:{invocation:asc},limit:$n){%s}}}""" % (self.PROJECT, self.TOKEN), {"a": c.id, "n": limit})
         projects = data.get("projects_metadata") or []
         each = max(1, limit // max(1, len(projects)))
         return [w for p in projects
-                for w in self._tokens(p.get("tokens"), _s(p.get("name")), _s(p.get("artist_name")))[:each]][:limit]
+                for w in self._tokens(p.get("tokens"), _s(p.get("name")), _s(p.get("artist_name")), p)[:each]][:limit]
 
     @staticmethod
-    def _tokens(tokens: Any, name: str, artist: str) -> list[Work]:
+    def _artists(p: dict[str, Any]) -> tuple[Artist, ...]:
+        """Who made a project. Several profiles are a collaboration, whose one address is nobody's in particular."""
+        name, address = _s(p.get("artist_name")), _s(p.get("artist_address")).lower()
+        profiles = [x for x in p.get("artist_profiles") or [] if isinstance(x, dict)]
+        alone = len(profiles) < 2
+        out = tuple(Artist(name if alone and name else _s(x.get("display_name")), address if alone else "",
+                           https(x.get("website_url")), _texts("Art Blocks", x.get("bio"))) for x in profiles)
+        return tuple(a for a in out if a.name) or ((Artist(name, address),) if name else ())
+
+    def about(self, c: Candidate) -> Facts:
+        artist = c.kind == "artist"
+        if not re.fullmatch(r"0x[0-9a-f]{40}" if artist else r"0x[0-9a-f]{40}-\d+", c.id):
+            raise VendorError("not an Art Blocks id")
+        query = """query($v:String!){projects_metadata(where:{chain_id:{_eq:1},%s:{_eq:$v},
+            invocations:{_gt:"0"}},order_by:{project_id:asc},limit:40){%s}}"""
+        data = _graphql(self.get, ARTBLOCKS, query % ("artist_address" if artist else "id", self.PROJECT), {"v": c.id})
+        projects = data.get("projects_metadata") or []
+        if not projects:
+            raise VendorError("artblocks: knows nothing of that")
+        if artist:                              # a project made alone, where the profile is this artist's
+            who = next((a for p in projects if len(a := self._artists(p)) == 1 and a[0].bios),
+                       self._artists(projects[0])[:1])
+            return Facts(who[0].name if who else "", artists=who, names=tuple(_s(p.get("name")) for p in projects))
+        p = projects[0]
+        return Facts(_s(p.get("name")), _s(p.get("artist_name")), _texts("Art Blocks", p.get("description")),
+                     self._artists(p))
+
+    @classmethod
+    def _tokens(cls, tokens: Any, name: str, artist: str, project: dict[str, Any]) -> list[Work]:
+        description, artists = plain(project.get("description")), cls._artists(project)
         return [Work(f"{name} #{t.get('invocation')}", source, artist, https(t.get("preview_asset_url")), "web", "evm",
-                     _s(t.get("contract_address")), _s(t.get("token_id")), "erc721")
+                     _s(t.get("contract_address")), _s(t.get("token_id")), "erc721", description, "", artists, description)
                 for t in tokens or [] if (source := https(t.get("live_view_url")))]
 
     def works(self, c: Candidate, limit: int) -> list[Work]:
@@ -195,18 +282,51 @@ class ArtBlocks(Vendor):
             return self._artist_works(c, limit)
         if not re.fullmatch(r"0x[0-9a-f]{40}-\d+", c.id):
             raise VendorError("not an Art Blocks project id")
-        data = _graphql(self.get, ARTBLOCKS, """query($p:String!,$n:Int!){projects_metadata(where:{id:{_eq:$p}}){name artist_name}
+        data = _graphql(self.get, ARTBLOCKS, """query($p:String!,$n:Int!){projects_metadata(where:{id:{_eq:$p}}){%s}
             tokens_metadata(where:{project_id:{_eq:$p}},order_by:{invocation:asc},limit:$n)
-            {%s}}""" % self.TOKEN, {"p": c.id, "n": limit})
+            {%s}}""" % (self.PROJECT, self.TOKEN), {"p": c.id, "n": limit})
         project = (data.get("projects_metadata") or [{}])[0]
         name, artist = _s(project.get("name")) or c.title, _s(project.get("artist_name")) or c.artist
-        return self._tokens(data.get("tokens_metadata"), name, artist)
+        return self._tokens(data.get("tokens_metadata"), name, artist, project)
 
 
 # ---------- objkt (Tezos) ----------
 class Objkt(Vendor):
     name = "objkt"
-    TOKEN = "token_id name mime artifact_uri display_uri fa_contract fa{name} creators{holder{alias address}}"
+    HOLDER = "alias address description website flag"
+    TOKEN = ("token_id name description mime artifact_uri display_uri fa_contract fa{name description} "
+             "creators{holder{%s}}" % HOLDER)
+
+    @staticmethod
+    def _artist(h: Any, name: str = "") -> Artist | None:
+        """An account as an artist. What a flagged account says of itself is left out; a contract is not a person."""
+        h = h if isinstance(h, dict) else {}
+        name, address = _s(h.get("alias")) or name, _s(h.get("address"))
+        if not name:
+            return None
+        address = address if ADDRESS.match(address) and not address.startswith("KT1") else ""
+        if h.get("flag") != "none":
+            return Artist(name, address)
+        return Artist(name, address, https(h.get("website")),
+                      _texts("objkt", h.get("description"), f"https://objkt.com/users/{address}" if address else ""))
+
+    def about(self, c: Candidate) -> Facts:
+        if not ADDRESS.match(c.id) or c.id.startswith("0x"):
+            raise VendorError("not a Tezos address")
+        if c.kind == "collection":
+            data = _graphql(self.get, OBJKT, "query($a:String!){fa(where:{contract:{_eq:$a}}){name description creator{%s}}}"
+                            % self.HOLDER, {"a": c.id})
+            f = next(iter(data.get("fa") or []), None)
+            if not f:
+                raise VendorError("objkt: knows nothing of that")
+            who = self._artist(f.get("creator"))
+            return Facts(_s(f.get("name")), who.name if who else "",
+                         _texts("objkt", f.get("description"), f"https://objkt.com/collections/{c.id}"), (who,) if who else ())
+        data = _graphql(self.get, OBJKT, "query($a:String!){holder(where:{address:{_eq:$a}}){%s}}" % self.HOLDER, {"a": c.id})
+        who = self._artist(next(iter(data.get("holder") or []), None), c.title)
+        if not who:
+            raise VendorError("objkt: knows nothing of that")
+        return Facts(who.name, artists=(who,))
 
     def search(self, query: str) -> list[Candidate]:
         if query.startswith("http") or query.startswith("0x"):
@@ -249,8 +369,11 @@ class Objkt(Vendor):
                 "web" if mime in ("application/x-directory", "text/html") else ""
             artist = ", ".join(_s((x.get("holder") or {}).get("alias")) for x in t.get("creators") or []
                                if _s((x.get("holder") or {}).get("alias")))
+            artists = tuple(a for x in t.get("creators") or [] if (a := self._artist(x.get("holder"))))
             out.append(Work(_s(t.get("name")), source, artist or c.artist, https(t.get("display_uri")), kind, "tezos",
-                            _s(t.get("fa_contract")), _s(t.get("token_id")), "fa2"))
+                            _s(t.get("fa_contract")), _s(t.get("token_id")), "fa2", plain(t.get("description")),
+                            "animated-gif" if mime == "image/gif" else "", artists,
+                            plain((t.get("fa") or {}).get("description")) if c.kind == "collection" else ""))
         return out
 
 
@@ -288,6 +411,37 @@ class Feed(Vendor):
 
     def works(self, c: Candidate, limit: int) -> list[Work]:
         raise VendorError("a feed playlist is played by its URL, as its curator signed it")
+
+    def about(self, c: Candidate) -> Facts:
+        """What the curator signed: the playlist's summary, and each work's manifest where it carries one."""
+        doc = self.get(c.url)
+        if not isinstance(doc, dict) or not isinstance(doc.get("items"), list) or not doc.get("signatures"):
+            raise VendorError("feed: that playlist is gone, empty or unsigned")
+        works = tuple(w for i in doc["items"] if isinstance(i, dict) and (w := self._work(i)).title)
+        artists = tuple({a.name: a for w in works for a in w.artists}.values())
+        return Facts(_s(doc.get("title")), c.artist, _texts(c.artist or "the DP-1 feed", doc.get("summary"), c.url),
+                     artists, works, tuple(w.title for w in works))
+
+    @staticmethod
+    def _work(item: dict[str, Any]) -> Work:
+        def obj(v: Any) -> dict[str, Any]:
+            return v if isinstance(v, dict) else {}
+
+        def objs(v: Any) -> list[dict[str, Any]]:
+            return [x for x in v if isinstance(x, dict)] if isinstance(v, list) else []
+
+        meta = obj(obj(item.get("inlineManifest")).get("metadata"))
+
+        def person(name: str, a: dict[str, Any]) -> Artist:
+            sites = [https(x.get("url")) for x in objs(a.get("links")) if x.get("type") == "website"]
+            bios = [_texts(_s(b.get("source")) or "the DP-1 feed", b.get("text"), https(b.get("sourceUrl")))
+                    for b in objs(a.get("biographies"))]
+            return Artist(name, website=next(iter(sites), ""), bios=tuple(t for texts in bios for t in texts))
+
+        artists = tuple(person(name, a) for a in objs(meta.get("artists"))
+                        if (name := _s(a.get("alias")) or _s(a.get("name"))))
+        return Work(_s(item.get("title")) or _s(meta.get("title")), "", ", ".join(a.name for a in artists),
+                    description=plain(meta.get("description")), artists=artists)
 
 
 # ---------- Feral File's source resolver (Raster behind it) ----------

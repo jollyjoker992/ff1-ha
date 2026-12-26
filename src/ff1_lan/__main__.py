@@ -21,7 +21,8 @@ async def run(args: argparse.Namespace) -> object:
                 return {"status": await ff1.status(), "device": await ff1.device(), "metrics": await ff1.metrics()}
             case "now":
                 player = await ff1.player()
-                return {"now": player.now, "of": len(player.works), "render": player.render, "sleeping": player.sleeping}
+                return {"now": player.now, "of": len(player.works), "playlist": player.playlist,
+                        "summary": player.summary, "render": player.render, "sleeping": player.sleeping}
             case "health":
                 return {"media": await ff1.media_health(), "cache": await ff1.cache(), "panel": await ff1.panel()}
             case "sleep":

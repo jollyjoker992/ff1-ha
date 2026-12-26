@@ -11,8 +11,8 @@
 
 - a **playlist URL**, when the feed already holds a signed DP-1 playlist for it (the curator's own document is
   better than one rebuilt here: it is played as signed), or
-- a **DP-1 playlist** made here from the vendor's works (spec v1.1.0: `dpVersion`, `title`, `items` with
-  `source`, `duration`, `provenance`), signed as `curator` with this installation's key when one is given.
+- a **DP-1 playlist** made here from the vendor's works (spec v1.2.0: `dpVersion`, `title`, `summary`, `items` with
+  `source`, `duration`, `provenance` and an `inlineManifest`: the artist, picture, description and biography), signed as `curator` with this installation's key when one is given.
 
 "Best" is decided here, not by the caller: how well the title or artist matches what was asked, then the
 source (a curated, signed feed playlist; then the vendor that owns the collection; then the resolver, which
@@ -26,6 +26,7 @@ has not answered by then is named among the failed, and the rest is used.
 
 from __future__ import annotations
 
+import json
 import re
 import time
 import uuid
@@ -37,9 +38,13 @@ from typing import Any
 from .names import Known, Match, match
 from .parallel import TIMEOUT, NotWaitedFor, gather
 from .signing import Key
-from .vendors import VENDORS, Candidate, Fetch, VendorError, Work, fetch
+from .vendors import VENDORS, Artist, Candidate, Fetch, VendorError, Work, fetch
 
-DP_VERSION = "1.1.0"
+DP_VERSION = "1.2.0"
+REF_VERSION = "1.2.0"                                            # of the manifest: the oldest that has all we write
+CHAIN_ID = {"evm": "eip155:1", "tezos": "tezos:NetXdQprcVkpaWU"} # every source here is asked for the main networks only
+MEDIUM = {"web": "software", "video": "video", "image": "image"}
+MAX_DOCUMENT = 900_000                                           # bytes; an FF1's client takes a playlist up to 1 MiB
 MAX_ITEMS = 100
 DEFAULT_ITEMS = 30
 DURATION = {"web": 600, "video": 300, "image": 120, "": 300}     # seconds on screen, by kind of work
@@ -154,30 +159,76 @@ def parse_ref(ref: str) -> Candidate:
     return Candidate(vendor, kind, ident, "")
 
 
-def _item(w: Work) -> dict[str, Any]:
+def _person(a: Artist) -> dict[str, Any]:
+    person: dict[str, Any] = {"name": a.name}
+    if a.address:
+        person["addresses"] = [a.address]
+    if a.bios:
+        person["biographies"] = [{"text": b.text, **({"source": b.source} if b.source else {}),
+                                  **({"sourceUrl": b.url} if b.url else {})} for b in a.bios]
+    if a.website:
+        person["links"] = [{"type": "website", "url": a.website}]
+    return person
+
+
+def _manifest(w: Work, item_id: str, created: str) -> dict[str, Any]:
+    """The label of a work (DP-1 Ref Manifest): what an FF1 and the Feral File app show beside it."""
+    meta: dict[str, Any] = {"title": w.title[:200] or "Untitled"}
+    if artists := w.artists or ((Artist(w.artist),) if w.artist else ()):
+        meta["artists"] = [_person(a) for a in artists]
+    if w.description:
+        meta["description"] = w.description
+    if medium := w.medium or MEDIUM.get(w.kind):
+        meta["medium"] = {"type": medium}
+    if w.thumbnail:
+        meta["thumbnails"] = {"default": {"uri": w.thumbnail}}
+    return {"refVersion": REF_VERSION, "id": f"ref-{item_id}", "created": created, "locale": "en", "metadata": meta}
+
+
+def _fit(doc: dict[str, Any]) -> dict[str, Any]:
+    """Under `MAX_DOCUMENT`: many works with long texts lose the biographies first, then the descriptions."""
+    for part in ("biographies", "description"):
+        if len(json.dumps(doc)) <= MAX_DOCUMENT:
+            break
+        for item in doc["items"]:
+            meta = item["inlineManifest"]["metadata"]
+            for holder in (meta, *meta.get("artists", ())):
+                holder.pop(part, None)
+    return doc
+
+
+def _item(w: Work, created: str) -> dict[str, Any]:
     item: dict[str, Any] = {"id": str(uuid.uuid5(uuid.NAMESPACE_URL, w.source)), "title": w.title[:200] or "Untitled",
                             "source": w.source, "duration": DURATION.get(w.kind, DURATION[""]), "license": "open"}
     if w.chain and w.contract:
-        contract = {"chain": w.chain, "address": w.contract}
+        contract = {"chain": w.chain, "chainId": CHAIN_ID[w.chain], "address": w.contract}
         if w.standard:
             contract["standard"] = w.standard
         if w.token_id:
             contract["tokenId"] = w.token_id
         item["provenance"] = {"type": "onChain", "contract": contract}
+    item["inlineManifest"] = _manifest(w, item["id"], created)
     return item
 
 
-def document(title: str, works: list[Work], now: datetime | None = None) -> dict[str, Any]:
+def document(title: str, works: list[Work], now: datetime | None = None, summary: str = "") -> dict[str, Any]:
     if not works:
         raise VendorError("no work with a source the FF1 can load")
+    created = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     seen, items = set(), []
     for w in works:
         if w.source not in seen:
             seen.add(w.source)
-            items.append(_item(w))
-    return {"dpVersion": DP_VERSION, "id": str(uuid.uuid4()), "title": title[:200],
-            "created": (now or datetime.now(timezone.utc)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "items": items}
+            items.append(_item(w, created))
+    return _fit({"dpVersion": DP_VERSION, "id": str(uuid.uuid4()), "title": title[:200], "created": created,
+                 **({"summary": summary} if summary else {}), "items": items})
+
+
+def _summary(works: list[Work], addresses: set[str]) -> str:
+    """The playlist in words: the collection's own description, or the biography of the artist at `addresses`."""
+    if not addresses:
+        return works[0].series_about if works else ""
+    return next((a.bios[0].text for w in works for a in w.artists if a.bios and a.address in addresses), "")
 
 
 def _variety(works: list[Work]) -> int:
@@ -233,12 +284,14 @@ def build(candidate: Candidate, limit: int = DEFAULT_ITEMS, key: Key | None = No
         works, source, name, skipped = _artist([candidate, *others], limit, get)
         by = candidate.artist or candidate.title or name or (works[0].artist if works else "")
         title = f"Works by {by}" if by else "Playlist"
+        summary = _summary(works, {candidate.id, *(c.id for c in others)})
     else:
         works = _one(candidate.vendor, lambda: VENDORS[candidate.vendor](get).works(candidate, limit))
         source, title = candidate.ref, candidate.title or "Playlist"
         if candidate.artist and candidate.artist.lower() not in title.lower():
             title = f"{title} by {candidate.artist}"
-    doc = document(title, works)
+        summary = _summary(works, set())
+    doc = document(title, works, summary=summary)
     signed_by = ""
     if key is not None:
         doc["curators"] = [{"name": "ff1-playlist", "key": key.did}]

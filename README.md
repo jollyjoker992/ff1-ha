@@ -27,7 +27,7 @@ controller, which this client never sends; use the Feral File app or
 async with aiohttp.ClientSession() as s:
     ff1 = Ff1Client(s, "192.0.2.10")
     status = await ff1.status()            # identity, firmware, whether the LAN may send commands
-    player = await ff1.player()            # player.now: title, artist, thumbnail
+    player = await ff1.player()            # player.now: title, artist, thumbnail, description, artists' biographies
     await ff1.set_volume(20)
     await ff1.sleep()                      # dark screen until the schedule's wake time, or wake()
     async for kind, message in ff1.notifications():   # device_status, player_status, ddc_status, …
@@ -49,6 +49,8 @@ itself, with its device id and name.
 python -m ff1_playlist match "tyler hops"          # the well-known name that is meant; no network
 python -m ff1_playlist names --kind artist         # all of them
 python -m ff1_playlist find "tyler hobbs"          # what the sources know, best first
+python -m ff1_playlist about "tyler hobbs"         # what the sources say of an artist, a collection or a playlist
+python -m ff1_playlist about "social codes" --work "scrampled"   # ... and of one work in it
 python -m ff1_playlist build "fidenza"             # -> {"request": {"playlistUrl": ...}}: Art Blocks' own signed playlist
 python -m ff1_playlist build "tyler hobbs" --limit 20   # -> {"request": {"dp1_call": {...}}}: built and signed here
 ```
@@ -80,8 +82,14 @@ different pieces. A source that is down or slow (10 seconds a
 stage) is named in `failed` and the others still answer. Nothing but these
 four hosts is ever fetched, and only `https` (or `ipfs://` through a gateway) sources reach a playlist.
 
-A built playlist follows DP-1 v1.1.0 (`dpVersion`, `title`, `items` with `source`, `duration`, `license`,
-on-chain `provenance`) and is signed as `curator` the way `dp1-js` and `ff-cli` sign: SHA-256 over the JCS
+`about` gives the descriptions and biographies word for word, each with who wrote it: the summary and the works'
+manifests of a signed feed playlist, a project's description and its artist's biography on Art Blocks, a
+collection's or an account's own words on objkt (not a flagged account's). It sums nothing up; no text is an answer.
+
+A built playlist follows DP-1 v1.2.0 (`dpVersion`, `title`, `summary`, `items` with `source`, `duration`, `license`,
+on-chain `provenance` with its `chainId`, and an `inlineManifest`: the artist, picture, medium, description and
+biography, which is where an FF1 reads the artist's name from). Were it to pass 900 kB, the biographies are left out,
+then the descriptions. It is signed as `curator` the way `dp1-js` and `ff-cli` sign: SHA-256 over the JCS
 canonical form plus a newline, Ed25519 over that digest, `kid` a `did:key`. The key is made on first use at
 `FF1_PLAYLIST_KEY` (default `~/.config/ff1-playlist/key`, mode 0600, base64 PKCS#8 DER as ff-cli keeps its
 own). The builder never talks to an FF1: `request` is what the device's `displayPlaylist` takes, sent by
@@ -123,7 +131,9 @@ What it gives, per FF1 (entity ids are fixed: `<platform>.<device id>_<key>`, as
 - **switch**: the sleep schedule. **buttons**: reload artwork, default playlist, restart.
 - **services** on the media player: `ff1.show_playlist` (a signed playlist's URL or a DP-1 playlist from the
   builder), `ff1.rotate`, `ff1.set_sleep_schedule` (on or off, sleep and wake times), `ff1.set_work_duration`
-  (seconds each work stays on screen, for every playlist; 0: each playlist's own), `ff1.set_framing` (fit or fill).
+  (seconds each work stays on screen, for every playlist; 0: each playlist's own), `ff1.set_framing` (fit or fill),
+  `ff1.about_work` (answers with the description, medium, credit and artists' biographies of the work on screen, and
+  the playlist's title and summary; empty where the playlist does not say).
 
 It listens to the device's notification socket, so a new work or a volume change shows at once, and polls
 every minute as the safety net (the slow reads every ten). When the owner closes LAN control in the Feral

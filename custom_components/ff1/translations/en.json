@@ -170,6 +170,10 @@
           "description": "fit or fill."
         }
       }
+    },
+    "about_work": {
+      "name": "About the work on screen",
+      "description": "The work's description, medium and credit, its artists' biographies, and the playlist it is in."
     }
   }
 }

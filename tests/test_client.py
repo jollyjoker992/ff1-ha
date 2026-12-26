@@ -11,7 +11,7 @@ from aiohttp.test_utils import TestServer
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / "tests")]
 
-from fake_ff1 import DEVICE_ID, LAN_OPEN, Ff1  # noqa: E402
+from fake_ff1 import DEVICE_ID, LAN_OPEN, Ff1, work  # noqa: E402
 from ff1_lan import (CONTROL, READ, Busy, Ff1Client, LanClosed, Locked, NotAllowed, Rejected,  # noqa: E402
                      Unreachable, parse_prometheus)
 from ff1_lan.models import Device, Metrics, Panel, Player, Status  # noqa: E402
@@ -228,6 +228,20 @@ class Parsing(unittest.TestCase):
     def test_a_thumbnail_is_https_or_nothing(self):
         item = {"inlineManifest": {"metadata": {"thumbnails": {"small": {"uri": "http://plain.example/a.jpg"}}}}}
         self.assertEqual(Player.parse({"index": 0, "items": [item]}).now.thumbnail, "")
+
+    def test_a_work_in_words(self):
+        now = Player.parse({"index": 0, "items": [work(1)], "playlist": {"title": "Studies", "summary": "Three."}})
+        w = now.now
+        self.assertEqual((w.description, w.medium, w.credit), ("The study numbered 1.", "Custom software, Silent", "© Ada Example"))
+        self.assertEqual([(a.name, a.bio, a.bio_source) for a in w.artists],
+                         [("Ada Example", "Ada draws with code.", "Example Gallery")])
+        self.assertEqual((now.playlist, now.summary), ("Studies", "Three."))
+        self.assertNotIn("art.example", repr(now))                                   # never where it is loaded from
+        for junk in ({"artists": "x", "medium": [], "description": 5}, {"artists": [None, {}, {"name": "B", "biographies": [3]}],
+                                                                       "medium": {"details": "x"}}):
+            Player.parse({"index": 0, "items": [{"inlineManifest": {"metadata": junk}}], "playlist": "x"})
+        long = {"inlineManifest": {"metadata": {"description": "a" * 9000}}}
+        self.assertEqual(len(Player.parse({"index": 0, "items": [long]}).now.description), 4000)
 
     def test_prometheus(self):
         self.assertEqual(parse_prometheus("# c\na 1\nb{x=\"y z\"} 2.5\nbroken\n"), {"a": 1.0, 'b{x="y z"}': 2.5})

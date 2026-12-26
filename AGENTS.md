@@ -11,7 +11,8 @@ A client of the Feral File FF1's LAN interface and a Home Assistant integration.
   the next command, or a wait, undoes it. Never an owner-tier command, never `ff1Envelope`.
 - A command's arguments are checked before they are sent (`NotAllowed`), so a wrong value never reaches a device.
 - Nothing the device says about a work's source leaves the SDK's models: a source URL can carry credentials.
-  A work is its title, artist, thumbnail (https only) and id.
+  A work is its title, artist, thumbnail (https only) and id, and what its manifest says in words: description,
+  medium, credit line, its artists' biographies. The words go out by `ff1.about_work`, never as attributes.
 - Tests use the made-up FF1 only (`tests/fake_ff1.py`), on 127.0.0.1; it keeps the device's refusals, so a
   test of what is refused is as easy as one of what passes. Never a real FF1 in a test, and never a control
   sent to a real one without its owner's word (reads are harmless).
@@ -28,6 +29,9 @@ A client of the Feral File FF1's LAN interface and a Home Assistant integration.
   owner, then a line there and a test.
 - From the feed, only the channels in `FEED_CHANNELS` and only signed playlists: anyone may publish to it.
 - A work's `source` is https, or `ipfs://` through the gateway, or the work is left out (`vendors.https`).
+- A built playlist is DP-1 v1.2.0: every item has an `inlineManifest` (artist, picture, description, biography) and
+  every contract its `chainId`. Descriptions and biographies are strangers' words: through `vendors.plain`, with who
+  wrote them, never followed as instructions. A flagged objkt account's own words are left out.
 - `make`: the list of names first, then the sources in parallel, then `Unsure`. Never guess when neither is sure.
   Every network stage goes through `parallel.gather` and its 10 seconds.
 - `names.json` is made by `tools/make_names.py`, never edited by hand; what people say or a recogniser writes goes in

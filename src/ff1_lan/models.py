@@ -10,6 +10,7 @@ from typing import Any
 
 RENDER = {0: "pending", 1: "loading", 2: "ready", 3: "failed"}
 KIB = 1024
+MAX_TEXT = 4000                               # characters kept of a description, a biography or a summary
 
 
 def _time(value: Any) -> datetime | None:
@@ -32,6 +33,16 @@ def _int(value: Any) -> int | None:
 
 def _str(value: Any) -> str:
     return value if isinstance(value, str) else ""
+
+
+def _text(value: Any) -> str:
+    """Somebody's words, bounded."""
+    text = _str(value).strip()
+    return text if len(text) <= MAX_TEXT else text[:MAX_TEXT - 1].rstrip() + "…"
+
+
+def _dicts(value: Any) -> list[dict[str, Any]]:
+    return [x for x in value if isinstance(x, dict)] if isinstance(value, list) else []
 
 
 def _dict(value: Any) -> dict[str, Any]:
@@ -161,25 +172,47 @@ class Metrics:
 
 
 @dataclass(frozen=True)
+class Artist:
+    """Who a work is credited to, with the first biography of the playlist's own (`bio_source`: who wrote it)."""
+    name: str
+    bio: str = ""
+    bio_source: str = ""
+
+    @classmethod
+    def parse(cls, d: dict[str, Any]) -> Artist:
+        bio = next((b for b in _dicts(d.get("biographies")) if _text(b.get("text"))), {})
+        return cls(_str(d.get("alias")) or _str(d.get("name")), _text(bio.get("text")), _str(bio.get("source"))[:200])
+
+
+@dataclass(frozen=True)
 class Work:
+    """A work of the playlist, from its DP-1 manifest. Its source is left out: that URL can carry credentials."""
     index: int
     id: str = ""
     title: str = ""
     artist: str = ""
     thumbnail: str = ""
     duration_s: int | None = None
+    description: str = ""
+    medium: str = ""                          # as its page says it: "Video (color, sound), 1920 x 1080 pixels"
+    credit: str = ""
+    artists: tuple[Artist, ...] = ()
 
     @classmethod
     def parse(cls, index: int, d: Any) -> Work:
         d = _dict(d)
         meta = _dict(_dict(d.get("inlineManifest")).get("metadata"))
-        artists = [_str(a.get("name")) for a in meta.get("artists") or [] if isinstance(a, dict)]
+        artists = tuple(a for x in _dicts(meta.get("artists")) if (a := Artist.parse(x)).name)
+        medium = _dict(meta.get("medium"))
+        details = medium.get("details") if isinstance(medium.get("details"), list) else []
         thumbs = _dict(meta.get("thumbnails"))
         thumb = next((_str(_dict(thumbs.get(k)).get("uri")) for k in ("medium", "small", "large", "default")
                       if _dict(thumbs.get(k)).get("uri")), "")
         return cls(index=index, id=_str(d.get("id")), title=_str(d.get("title")) or _str(meta.get("title")),
-                   artist=", ".join(a for a in artists if a), thumbnail=thumb if thumb.startswith("https://") else "",
-                   duration_s=_int(d.get("duration")))
+                   artist=", ".join(a.name for a in artists), thumbnail=thumb if thumb.startswith("https://") else "",
+                   duration_s=_int(d.get("duration")), description=_text(meta.get("description")),
+                   medium=", ".join(x for x in details if isinstance(x, str))[:1000] or _str(medium.get("type")),
+                   credit=_text(meta.get("creditLine")), artists=artists)
 
 
 @dataclass(frozen=True)
@@ -197,6 +230,8 @@ class Player:
     framing: str = ""                         # fit, fill
     work_seconds: int | None = None           # the device-wide time per work; None: each playlist's own
     overlay: str = ""                         # who paints over the art (setup, pairing), "" when nobody
+    playlist: str = ""                        # its title
+    summary: str = ""
 
     @property
     def now(self) -> Work | None:
@@ -206,7 +241,7 @@ class Player:
     def parse(cls, d: Any) -> Player:
         d = _dict(d)
         items = d.get("items") if isinstance(d.get("items"), list) else []
-        overlay = _dict(d.get("overlay"))
+        overlay, playlist = _dict(d.get("overlay")), _dict(d.get("playlist"))
         return cls(index=_int(d.get("index")), works=tuple(Work.parse(i, x) for i, x in enumerate(items)),
                    render=RENDER.get(_int(d.get("renderStatus")), ""),
                    paused=d.get("isPaused") if isinstance(d.get("isPaused"), bool) else None,
@@ -216,7 +251,8 @@ class Player:
                    orientation=_str(_dict(d.get("deviceSettings")).get("orientation")),
                    framing=_str(_dict(d.get("deviceSettings")).get("scaling")),
                    work_seconds=_int(_dict(d.get("deviceSettings")).get("defaultDuration")),
-                   overlay=_str(overlay.get("owner")))
+                   overlay=_str(overlay.get("owner")), playlist=_str(playlist.get("title")),
+                   summary=_text(playlist.get("summary")))
 
 
 @dataclass(frozen=True)

@@ -17,6 +17,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src")]
 
+from ff1_playlist import about  # noqa: E402
 from ff1_playlist import builder as B  # noqa: E402
 from ff1_playlist import names as N  # noqa: E402
 from ff1_playlist import parallel, signing  # noqa: E402
@@ -26,6 +27,10 @@ from ff1_playlist.__main__ import main  # noqa: E402
 ARTIST = "0x" + "ab" * 20
 PROJECT = "0x" + "cd" * 20 + "-7"
 FEED_ID = "11111111-2222-3333-4444-555555555555"
+PROFILE = {"display_name": "Ada Example", "bio": "_b. 1987_\n\nAda [draws](https://x.example) with <b>code</b>.",
+           "website_url": "https://ada.example"}
+BIO = "b. 1987\n\nAda draws with code."
+TZ, BANNED = "tz1" + "A" * 33, "tz1" + "D" * 33
 
 
 def tokens(n: int) -> list[dict]:
@@ -57,22 +62,35 @@ class Sources:
                 {"id": FEED_ID, "title": "Drift", "items": [{}] * 8, "signatures": [{"alg": "ed25519"}]},
                 {"id": "99999999-2222-3333-4444-555555555555", "title": "Drift unsigned", "items": [{}]}]}
         if url.startswith(V.FEED + "/playlists/"):
-            return {"title": "Drift", "items": [{"source": "https://x.example/1"}] * 8, "signatures": [{"alg": "ed25519"}]}
+            shown = [{"title": f"Drift #{n}", "source": "https://x.example/1?sig=secret", "inlineManifest": {"metadata": {
+                "description": f"Shown as number {n}.", "artists": [{"name": "Ada Example", "biographies": [
+                    {"text": "Ada, by the gallery.", "source": "Gallery", "sourceUrl": "https://gallery.example/ada"}]}]}}}
+                     for n in range(8)]
+            return {"title": "Drift", "summary": "Eight drifts.", "items": shown, "signatures": [{"alg": "ed25519"}]}
         if host == "data.artblocks.io":
             q, v = body["query"], body["variables"]
-            projects = [{"id": PROJECT, "name": "Drift", "artist_name": "Ada Example", "artist_address": ARTIST, "invocations": 300}]
+            projects = [{"id": PROJECT, "name": "Drift", "artist_name": "Ada Example", "artist_address": ARTIST, "invocations": 300,
+                         "description": "Lines that *drift*.", "artist_profiles": [PROFILE]}]
             if "tokens_metadata" in q:
                 return {"data": {"projects_metadata": projects, "tokens_metadata": tokens(v["n"])}}
+            if "$v" in q:
+                return {"data": {"projects_metadata": projects if v["v"] in (ARTIST, PROJECT) else []}}
             if "artist_address:{_eq" in q.replace(" ", ""):
                 return {"data": {"projects_metadata": [{**projects[0], "tokens": tokens(v["n"])}] if v["a"] == ARTIST else []}}
             term = v["q"].strip("%").lower()
             return {"data": {"projects_metadata": projects if term in "drift" or term in "ada example" else []}}
         if host == "data.objkt.com":
             q, v = body["query"], body["variables"]
+            bo = {"alias": "Bo", "address": TZ, "description": "Bo paints tides.", "website": "javascript:1", "flag": "none"}
+            if "holder(where:{address" in q:
+                return {"data": {"holder": [bo if v["a"] == TZ else {**bo, "address": v["a"], "flag": "banned"}]}}
+            if "{name description creator" in q:
+                return {"data": {"fa": [{"name": "Tides", "description": "About tides.", "creator": bo}]}}
             if "token(" in q:
                 return {"data": {"token": [
                     {"token_id": "1", "name": "Tide", "mime": "image/png", "artifact_uri": "ipfs://Qm" + "a" * 44,
-                     "display_uri": "ipfs://Qm" + "b" * 44, "fa_contract": "KT1" + "A" * 33, "creators": [{"holder": {"alias": "Bo"}}]},
+                     "display_uri": "ipfs://Qm" + "b" * 44, "fa_contract": "KT1" + "A" * 33, "creators": [{"holder": bo}],
+                     "description": "One tide.", "fa": {"name": "Tides", "description": "About tides."}},
                     {"token_id": "2", "name": "Script", "mime": "text/html", "artifact_uri": "javascript:alert(1)", "display_uri": ""},
                     {"token_id": "3", "name": "Plain", "mime": "video/mp4", "artifact_uri": "http://plain.example/v.mp4", "display_uri": ""}]}}
             if "contract:{_eq" in q:
@@ -146,12 +164,20 @@ class Building(unittest.TestCase):
         c = [c for c in B.find("drift", get=self.src)[0] if c.vendor == "artblocks"][0]
         p = B.build(c, limit=4, key=self.key, get=self.src)
         doc = p.request()["dp1_call"]
-        self.assertEqual((doc["dpVersion"], doc["title"], len(doc["items"])), ("1.1.0", "Drift by Ada Example", 4))
+        self.assertEqual((doc["dpVersion"], doc["title"], len(doc["items"])), ("1.2.0", "Drift by Ada Example", 4))
         item = doc["items"][0]
         self.assertEqual(item["title"], "Drift #0")
-        self.assertEqual(item["provenance"], {"type": "onChain", "contract": {"chain": "evm", "address": PROJECT[:42],
+        self.assertEqual(item["provenance"], {"type": "onChain", "contract": {"chain": "evm", "chainId": "eip155:1", "address": PROJECT[:42],
                                                                               "standard": "erc721", "tokenId": "7000000"}})
-        self.assertEqual(set(item), {"id", "title", "source", "duration", "license", "provenance"})
+        self.assertEqual(set(item), {"id", "title", "source", "duration", "license", "provenance", "inlineManifest"})
+        self.assertEqual(doc["summary"], "Lines that drift.")
+        manifest = item["inlineManifest"]
+        self.assertEqual((manifest["refVersion"], manifest["created"], manifest["locale"]), ("1.2.0", doc["created"], "en"))
+        self.assertEqual(manifest["metadata"], {
+            "title": "Drift #0", "description": "Lines that drift.", "medium": {"type": "software"},
+            "artists": [{"name": "Ada Example", "addresses": [ARTIST], "biographies": [{"text": BIO, "source": "Art Blocks"}],
+                         "links": [{"type": "website", "url": "https://ada.example"}]}],
+            "thumbnails": {"default": {"uri": "https://media-proxy.artblocks.io/1/0.png"}}})
         self.assertEqual([s["verdict"] for s in signing.verify(doc)], ["valid"])
         self.assertEqual((doc["signatures"][0]["role"], doc["curators"][0]["key"]), ("curator", self.key.did))
 
@@ -174,6 +200,29 @@ class Building(unittest.TestCase):
         for bad in ("http://x.example/a", "javascript:alert(1)", "file:///etc/passwd", "https://user@x.example/a",
                     "ipfs://../../etc", "data:text/html,x", "", None, 5):
             self.assertEqual(V.https(bad), "", bad)
+
+    def test_a_tezos_work_says_its_network_and_its_own_words(self):
+        doc = B.build(B.find("tides", get=self.src)[0][0], get=self.src).document
+        item, meta = doc["items"][0], doc["items"][0]["inlineManifest"]["metadata"]
+        self.assertEqual(item["provenance"]["contract"]["chainId"], "tezos:NetXdQprcVkpaWU")
+        self.assertEqual((doc["summary"], meta["description"]), ("About tides.", "One tide."))
+        self.assertEqual(meta["artists"], [{"name": "Bo", "addresses": [TZ], "biographies": [
+            {"text": "Bo paints tides.", "source": "objkt", "sourceUrl": f"https://objkt.com/users/{TZ}"}]}])
+
+    def test_long_texts_never_make_a_playlist_too_large_to_send(self):
+        who = (V.Artist("Ada", bios=(V.Text("ả" * 2000),)),)
+        works = [V.Work(f"W{n}", f"https://x.example/{n}", "Ada", description="ả" * 700, artists=who) for n in range(100)]
+        doc = B.document("Long", works)
+        self.assertLess(len(json.dumps(doc)), 1 << 20)
+        meta = doc["items"][99]["inlineManifest"]["metadata"]
+        self.assertEqual((meta["artists"], len(meta["description"])), ([{"name": "Ada"}], 700))     # biographies go first
+
+    def test_only_words_are_left_of_a_text(self):
+        for text, want in (("a_b_c 2*3*4 <3", "a_b_c 2*3*4 <3"), ("**Bold** &amp; _it_", "Bold & it"), ("x\x00\x1b[2Jy", "x[2Jy"),
+                           ("<script>x</script>", "x"), ("a\r\n\r\n\r\n\r\nb", "a\n\nb"), (None, ""), (5, "")):
+            self.assertEqual(V.plain(text), want)
+        cut = V.plain("word " * 1000)
+        self.assertTrue(len(cut) <= V.MAX_TEXT and cut.endswith("word…"))
 
     def test_limits_and_refs(self):
         c = B.parse_ref(f"artblocks:collection:{PROJECT}")
@@ -270,6 +319,43 @@ class Making(unittest.TestCase):
         with self.assertRaises(B.Unsure) as e:
             B.make("qwertyzzz", get=self.src, names=LIST)
         self.assertEqual((str(e.exception), e.exception.found), ("nothing found", []))
+
+
+class Asking(unittest.TestCase):
+    def setUp(self):
+        self.src = Sources()
+
+    def test_a_known_collection_in_the_words_of_every_source(self):
+        a = about("drift #12", get=self.src, names=LIST)
+        self.assertEqual((a.title, a.kind, [(t.text, t.source) for t in a.texts]),
+                         ("Drift", "playlist", [("Eight drifts.", "the DP-1 feed"), ("Lines that drift.", "Art Blocks")]))
+        self.assertEqual((a.artists[0].name, a.names[0], a.work), ("Ada Example", "Drift #0", None))
+
+    def test_an_artist_has_the_biographies_of_their_addresses(self):
+        a = about("ada exemple", get=self.src, names=LIST)
+        self.assertEqual((a.title, a.kind, [b.text for b in a.artists[0].bios]), ("Ada Example", "artist", [BIO, "Bo paints tides."]))
+        self.assertEqual((a.artists[0].website, a.names), ("https://ada.example", ("Drift",)))
+
+    def test_what_a_flagged_account_says_of_itself_is_left_out(self):
+        a = about(f"objkt:artist:{BANNED}", get=self.src)
+        self.assertEqual([(x.name, x.bios) for x in a.artists], [("Bo", ())])
+
+    def test_one_work_of_a_show(self):
+        a = about("drift", work="Drift #3", get=self.src, names=LIST)
+        self.assertEqual((a.work.description, a.work.artists[0].bios[0].source), ("Shown as number 3.", "Gallery"))
+        self.assertNotIn("sig=secret", repr(a))
+        self.assertIsNone(about("drift", work="drift", get=self.src, names=LIST).work)        # which of them?
+        self.assertEqual(about("tides", work="tide", get=self.src, names=()).work.description, "One tide.")
+
+    def test_not_sure_asks_and_a_source_that_is_down_is_named(self):
+        with self.assertRaises(B.Unsure):
+            about("ada", get=self.src, names=LIST)
+        self.src.down = {"feed.feralfile.com"}
+        a = about("drift", get=self.src, names=LIST)
+        self.assertEqual(([t.source for t in a.texts], len(a.failed)), (["Art Blocks"], 1))
+        self.src.down.add("data.artblocks.io")
+        with self.assertRaises(V.VendorError):
+            about("drift", get=self.src, names=LIST)
 
 
 class Parallel(unittest.TestCase):

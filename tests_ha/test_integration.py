@@ -170,6 +170,23 @@ async def test_an_unreachable_device_retries(hass: HomeAssistant, ff1):
     assert entry.state is ConfigEntryState.SETUP_RETRY
 
 
+async def test_about_the_work_on_screen(hass: HomeAssistant, ff1):
+    await _setup(hass, ff1)
+    mp = f"media_player.{P}_player"
+    sent = len(ff1.calls)
+    ask = lambda: hass.services.async_call(DOMAIN, "about_work", {"entity_id": mp}, blocking=True, return_response=True)  # noqa: E731
+    said = (await ask())[mp]
+    assert said["work"] == {"title": "Study #1", "artist": "Ada Example", "description": "The study numbered 1.",
+                            "medium": "Custom software, Silent", "credit": "© Ada Example",
+                            "artists": [{"name": "Ada Example", "bio": "Ada draws with code.", "bio_source": "Example Gallery"}]}
+    assert said["playlist"] == {"title": "Studies", "summary": "Three studies."}
+    assert len(ff1.calls) == sent and "art.example" not in str(said)
+    assert "The study numbered" not in str(hass.states.get(mp).as_dict())           # too long for an attribute
+    await hass.services.async_call("media_player", "turn_off", {"entity_id": mp}, blocking=True)
+    await hass.async_block_till_done()
+    assert (await ask())[mp] == {"work": None, "playlist": None}
+
+
 async def test_the_integrations_own_services(hass: HomeAssistant, ff1):
     await _setup(hass, ff1)
     mp = {"entity_id": f"media_player.{P}_player"}

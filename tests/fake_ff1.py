@@ -25,7 +25,10 @@ LAN_OPEN = {"connect", "displayPlaylist", "displayDefaultPlaylist", "refreshArtw
 
 def work(n: int) -> dict:
     return {"id": f"work-{n}", "title": f"Study #{n}", "duration": 300, "source": f"https://art.example/{n}?sig=secret",
-            "inlineManifest": {"metadata": {"title": f"Study #{n}", "artists": [{"name": "Ada Example"}],
+            "inlineManifest": {"metadata": {"title": f"Study #{n}", "artists": [{"name": "Ada Example", "biographies": [
+                                                {"text": "Ada draws with code.", "source": "Example Gallery"}]}],
+                                            "description": f"The study numbered {n}.", "creditLine": "© Ada Example",
+                                            "medium": {"type": "software", "details": ["Custom software", "Silent"]},
                                             "thumbnails": {"small": {"uri": f"https://img.example/{n}.jpg"}}}}}
 
 
@@ -68,7 +71,8 @@ class Ff1:
     def player(self, notification: bool = False) -> dict:
         d = {"ok": True, "castCommand": "displayPlaylist", "index": self.index, "renderStatus": self.render,
              "isPaused": False, "items": self.works, "loopMode": self.loop, "shuffle": self.shuffle,
-             "contentContext": "curated", "deviceSettings": {"orientation": "landscape", "scaling": self.framing}}
+             "contentContext": "curated", "playlist": {"title": "Studies", "summary": "Three studies."},
+             "deviceSettings": {"orientation": "landscape", "scaling": self.framing}}
         if self.work_seconds is not None:
             d["deviceSettings"]["defaultDuration"] = self.work_seconds
         if not notification:
